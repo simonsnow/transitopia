@@ -155,6 +155,10 @@ for n in 180:apple-touch-icon 192:transitopia-app-icon-192 512:transitopia-app-i
 done
 ```
 
+## Updates
+
+An open page reloads itself onto a new deploy (`src/update.ts`), since a phone following a vehicle can stay open, screen awake, for hours. Each production build writes `/version.json` (`{"build": …}`: the commit on Cloudflare Pages, else the build time) and bakes the same id into the bundle (`VITE_BUILD_ID`, `vite.config.ts`). The page fetches it (uncached) every 10 minutes while visible and whenever it comes back into view (at most once a minute). With a newer build out, it reloads when the page comes back into view, or once nobody has touched it (pointer, keys, wheel) for 2 minutes; never on the admin pages, which hold forms. The URL keeps the mode, map position, time and selection; following isn't in the URL, so it's handed over in `sessionStorage` and the transit map follows the vehicle again once it's selected (within 30 s of loading). A [home-screen](#home-screen) launch keeps the query after an update reload rather than starting live. A tab reloads at most once per build (`sessionStorage`), so a stale cached page can't loop. A lazy chunk that fails to load (an old build's, deleted by the deploy) reloads the page too, under the same once-only guard. Development builds don't check.
+
 ## Analytics
 
 Cloudflare Web Analytics (cookieless, no personal data) is injected at build time when `CF_WEB_ANALYTICS_TOKEN` is set (`vite.config.ts`), or by Cloudflare itself when Web Analytics is turned on in its dashboard.

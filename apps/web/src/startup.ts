@@ -1,14 +1,17 @@
 // Facts about how the page was opened, captured before the map writes its position to the URL.
 
+import { resumedAfterUpdate } from "./update.ts";
+
 /**
  * Opened from the home screen (or as an installed app): always start live (apps/web/README.md#home-screen).
  * iOS saves the URL the page was on when it was added, ignoring the manifest's start_url, so drop the
- * query (date, time, selection, preview…), keeping the path and map position (the hash).
+ * query (date, time, selection, preview…), keeping the path and map position (the hash). Not after
+ * an update reload (src/update.ts), which carries on where the page was.
  */
 const standalone =
   (navigator as { standalone?: boolean }).standalone === true
   || matchMedia("(display-mode: standalone)").matches;
-if (standalone && location.search)
+if (standalone && location.search && !resumedAfterUpdate)
   history.replaceState(
     history.state,
     "",

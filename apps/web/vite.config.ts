@@ -68,6 +68,25 @@ function analytics(token: string | undefined): Plugin {
   };
 }
 
+/**
+ * Production: /version.json names the build, which open pages poll to reload onto a new deploy
+ * (src/update.ts, apps/web/README.md#updates). The id is the commit on Cloudflare Pages, else the
+ * build time.
+ */
+function buildVersion(build: string): Plugin {
+  return {
+    name: "transitopia-build-version",
+    apply: "build",
+    generateBundle() {
+      this.emitFile({
+        type: "asset",
+        fileName: "version.json",
+        source: `${JSON.stringify({ build })}\n`,
+      });
+    },
+  };
+}
+
 // https://vitejs.dev/config/
 // The site's own URL (canonical links, share previews in index.html's %VITE_SITE_URL%): another
 // deployment sets VITE_SITE_URL in its build environment.
@@ -78,6 +97,11 @@ export default defineConfig(({ command, mode }) => {
   // Development uses the local server (npm run server) unless told otherwise (src/config.ts).
   if (command === "serve" && env.VITE_TRANSIT_API === undefined)
     process.env.VITE_TRANSIT_API = `http://localhost:${serverJson.port}/`;
+  const build =
+    command === "build" ?
+      (process.env.CF_PAGES_COMMIT_SHA ?? new Date().toISOString())
+    : undefined;
+  if (build) process.env.VITE_BUILD_ID = build;
   return {
     plugins: [
       react(),
@@ -85,6 +109,7 @@ export default defineConfig(({ command, mode }) => {
       devData(),
       basemapAssets(),
       analytics(env.CF_WEB_ANALYTICS_TOKEN),
+      ...(build ? [buildVersion(build)] : []),
     ],
     server: { port: 5173 },
     // MapLibre GL starts its worker with {type: "module"}, so it has to be built as an ES module.

@@ -32,6 +32,7 @@ import { LocateTip } from "./LocateTip.tsx";
 import { RouteCard } from "./RouteCard.tsx";
 import { FollowPill } from "./FollowPill.tsx";
 import { useWakeLock } from "../components/useWakeLock.ts";
+import { onUpdateReload, resumedAfterUpdate } from "../update.ts";
 import { useOverlayPadding } from "./overlayPadding.ts";
 import { FEEDS } from "./feeds.ts";
 import { VIEWS, lngLatBounds, startingView } from "./views.ts";
@@ -305,6 +306,7 @@ const EngineControls: React.FC<{
   useElsewhere(snap.elsewhere, onElsewhere);
   useOverlayPadding(engine);
   useWakeLock(snap.following && !!snap.selected);
+  useResumeFollowing(engine, snap);
   return (
     <>
       <TransitLayers engine={engine} snap={snap} />
@@ -321,6 +323,35 @@ const EngineControls: React.FC<{
     </>
   );
 };
+
+/** After an update reload, follow again only if the vehicle is selected this soon after load (ms). */
+const RESUME_FOLLOW_WITHIN_MS = 30_000;
+
+/**
+ * An update reload (src/update.ts) keeps the selection in the URL but not following it: say so
+ * before the reload, and follow again once the engine has selected the vehicle.
+ */
+function useResumeFollowing(
+  engine: TransitEngine,
+  snap: TransitSnapshot,
+): void {
+  const following = React.useRef(snap.following);
+  following.current = snap.following;
+  React.useEffect(
+    () =>
+      onUpdateReload(() =>
+        following.current ? { following: true } : undefined,
+      ),
+    [],
+  );
+  const resume = React.useRef(resumedAfterUpdate?.["following"] === true);
+  React.useEffect(() => {
+    if (!resume.current || !snap.selected) return;
+    resume.current = false;
+    // Only the vehicle the URL selected as the page loaded, not a later tap.
+    if (performance.now() < RESUME_FOLLOW_WITHIN_MS) engine.setFollowing(true);
+  }, [engine, snap.selected]);
+}
 
 /**
  * A `?select=` key no loaded feed has: ask the feature resolver where it is
