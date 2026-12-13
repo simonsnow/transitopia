@@ -158,6 +158,49 @@ describe("selectRoutes", () => {
     ).toThrow(/Two routes have the key 5/);
   });
 
+  it("merges period-specific route ids only when Calgary opts in", () => {
+    const rows = [
+      row("1-20800", "1", "Bowness/Forest Lawn"),
+      row("1-20803", "1", "Bowness/Forest Lawn"),
+      row("201-20786", "201", "Red Line", "0"),
+      row("201-20799", "201", "Red Line", "0"),
+    ];
+    const config = cfg({
+      mergePeriodRoutes: true,
+      routes: [
+        {
+          key: "red-line",
+          match: { route_long_name: "Red Line" },
+          kind: "track",
+        },
+      ],
+    });
+    const { routes } = selectRoutes(rows, config, "calgary-transit", undefined);
+    expect(routes).toHaveLength(2);
+    expect(routes.find((r) => r.key === "1")).toMatchObject({
+      gtfsRouteId: "1-20800",
+      mergedGtfsRouteIds: ["1-20803"],
+    });
+    expect(routes.find((r) => r.key === "red-line")).toMatchObject({
+      gtfsRouteId: "201-20786",
+      mergedGtfsRouteIds: ["201-20799"],
+    });
+    expect(() =>
+      selectRoutes(rows, cfg({ routes: [] }), "calgary-transit", undefined),
+    ).toThrow(/Two routes have the key 1/);
+    expect(() =>
+      selectRoutes(
+        [
+          row("1-20800", "1", "Bowness/Forest Lawn"),
+          row("1-20803", "2", "Different route"),
+        ],
+        config,
+        "calgary-transit",
+        undefined,
+      ),
+    ).toThrow(/differs from its other period/);
+  });
+
   it("keys merged feeds by route_id and can scope overrides to an agency", () => {
     const rows = [
       { ...row("1-VIC", "1", "Richardson"), agency_id: "victoria" },

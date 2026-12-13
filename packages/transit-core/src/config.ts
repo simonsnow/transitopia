@@ -331,6 +331,8 @@ const routes = z.strictObject({
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/, "expected #rrggbb")
     .exactOptional(),
+  /** Merge period-specific GTFS route_ids such as 1-20800 and 1-20803 into one named route. */
+  mergePeriodRoutes: z.boolean().exactOptional(),
   routes: z
     .array(route)
     .refine(

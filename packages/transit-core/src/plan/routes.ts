@@ -133,6 +133,15 @@ export function selectRoutes(
   const skipped: RouteSelection["skipped"] = [];
   const used = new Set<RouteConfig>();
   const routeByOverride = new Map<RouteConfig, PlanRoute>();
+  const periodRoutes = new Map<
+    string,
+    {
+      route: PlanRoute;
+      name: string | undefined;
+      type: string | undefined;
+      over: RouteConfig | undefined;
+    }
+  >();
   const colorsOf = new Map<string, string[]>();
   for (const row of rows) {
     const agency = row.agency_id ?? "";
@@ -151,6 +160,25 @@ export function selectRoutes(
       continue;
     }
     const over = cfg.routes.find((c) => matches(row, c.match));
+    const name = defaultKey(row);
+    const periodId =
+      cfg.mergePeriodRoutes ?
+        /^(.+)-\d+$/.exec(row.route_id ?? "")?.[1]
+      : undefined;
+    const prior = periodId && periodRoutes.get(periodId);
+    if (prior) {
+      if (
+        prior.name !== name
+        || prior.type !== row.route_type
+        || (over && over !== prior.over)
+        || prior.route.gtfsRouteId === row.route_id
+      )
+        throw new Error(
+          `GTFS route ${row.route_id} differs from its other period (${prior.route.gtfsRouteId})`,
+        );
+      (prior.route.mergedGtfsRouteIds ??= []).push(row.route_id!);
+      continue;
+    }
     if (over && used.has(over)) {
       const into = routeByOverride.get(over);
       if (!Array.isArray(over.match) || !into)
@@ -169,7 +197,6 @@ export function selectRoutes(
       });
       continue;
     }
-    const name = defaultKey(row);
     const key = over?.key ?? (keyBy === "route_id" ? row.route_id : name);
     if (!key) {
       skipped.push({
@@ -204,6 +231,13 @@ export function selectRoutes(
       ...(dataset ? { dataset } : {}),
     });
     if (over) routeByOverride.set(over, routes[routes.length - 1]!);
+    if (periodId)
+      periodRoutes.set(periodId, {
+        route: routes[routes.length - 1]!,
+        name,
+        type: row.route_type,
+        over,
+      });
   }
   const listed = (key: string) => {
     const i = cfg.routes.findIndex((c) => c.key === key);

@@ -1,5 +1,6 @@
 {
   "$comment": "How Calgary Transit's routes are drawn where the GTFS alone doesn't say; every route in the feed is drawn by default, and the format is in config/feeds/translink/routes.json. The GTFS has no route colours. The CTrain (route_type 0) is light rail, drawn track-level on the ctrain rail network (config/networks/ctrain/); matched by its long name, keyed and labelled by its colour. The MAX lines are drawn in their own colours, keyed by their GTFS short names (MO, MP, …). Colours are guesses from Calgary Transit's maps (OPEN-QUESTIONS #5); the 302 BRT has no colour of its own yet (OPEN-QUESTIONS #5).",
+  "mergePeriodRoutes": true,
   "routes": [
     {
       "key": "red-line",
