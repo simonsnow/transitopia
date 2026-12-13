@@ -31,6 +31,7 @@ import {
   log,
   readCyclingConfig,
 } from "@transitopia/data/paths.ts";
+import { fetchHeaders } from "./fetch-headers.ts";
 
 /** Downloaded extracts kept per area: they're large, and the OPL files are what's kept. */
 const KEEP_EXTRACTS = 1;
@@ -49,9 +50,15 @@ function hashing(hash: ReturnType<typeof createHash>): Transform {
 
 /** Download the extract (the URL redirects to a dated file, its checksum beside it); its path. */
 async function download(url: string, dir: string): Promise<string> {
-  const res = await fetch(url);
+  const get = (source: string) =>
+    fetchHeaders(source, {
+      onRetry: (error, attempt) =>
+        log(`${error.message}; retrying (${attempt}/3)`),
+    });
+  log(`opening ${url}`);
+  const res = await get(url);
   if (!res.ok || !res.body) throw new Error(`${url}: HTTP ${res.status}`);
-  const md5Res = await fetch(`${res.url}.md5`);
+  const md5Res = await get(`${res.url}.md5`);
   if (!md5Res.ok) throw new Error(`${res.url}.md5: HTTP ${md5Res.status}`);
   const expected = (await md5Res.text()).trim().split(/\s+/)[0];
 
