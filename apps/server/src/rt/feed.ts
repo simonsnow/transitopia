@@ -12,11 +12,6 @@ import type {
   FeedRealtime,
 } from "@transitopia/transit-core/config.ts";
 import {
-  gtfsRouteIds,
-  type FeedManifest,
-  type ServicePlan,
-} from "@transitopia/transit-core/plan/types.ts";
-import {
   compactSnapshot,
   decodeSnapshot,
   encodeSnapshot,
@@ -32,6 +27,11 @@ import type {
   LiveVehiclesSection,
   VersionPointer,
 } from "@transitopia/transit-core/rt/live.ts";
+import {
+  gtfsRouteIds,
+  isTrainLine,
+  type ServicePlan,
+} from "@transitopia/transit-core/plan/types.ts";
 import type { RtRouteAlert } from "@transitopia/transit-core/rt/changes.ts";
 import {
   cadence,
@@ -45,8 +45,27 @@ import {
   addDays,
   localDate,
   isServiceDate,
+  type ServiceDate,
 } from "@transitopia/transit-core/time.ts";
-import { PUBLIC_DIR, feedPaths } from "@transitopia/data/paths.ts";
+import {
+  feedPaths,
+  PUBLIC_DIR,
+  readFeedConfig,
+  readManifest,
+} from "@transitopia/data/paths.ts";
+import { routesByGtfsId } from "@transitopia/data/route-ids.ts";
+import {
+  scheduledStopTimes,
+  stopPositions,
+  tripRoutes,
+  type TripStopTimes,
+} from "@transitopia/data/gtfs-day.ts";
+import { resolveRouteId, withRealtimeIds } from "./route-ids.ts";
+import type { LonLat } from "@transitopia/transit-core/geo.ts";
+import {
+  FreezeWatch,
+  type FreezeFix,
+} from "@transitopia/transit-core/rt/stale.ts";
 import type { ProviderStatus } from "@transitopia/shared/admin-api.ts";
 import { Recorder } from "./recorder.ts";
 import { ServiceChanges } from "./changes.ts";
@@ -54,11 +73,13 @@ import type { Store } from "../store.ts";
 import { serverConfig } from "../config.ts";
 import {
   delayFor,
+  delaysFromTimes,
   fetchAlerts,
   fetchPositions,
   fetchTripUpdates,
+  NetworkError,
   tripFeedSummary,
-  type DecodedAlert,
+  UndecodableError,
   type TripDelays,
   type TripFeedSummary,
   type Upstream,
@@ -77,13 +98,6 @@ export interface FeedPollerOptions {
   historyDir: string;
   record: boolean;
   store: Store | undefined;
-  /** Every alerts poll, with the feed's SkyTrain lines by GTFS route_id (alert drafts, RtService). */
-  onAlerts?:
-    | ((
-        alerts: DecodedAlert[],
-        railKeyById: Map<string, string>,
-      ) => Promise<void>)
-    | undefined;
   log: (msg: string) => void;
 }
 
@@ -98,9 +112,28 @@ export class FeedPoller {
   private delays: TripDelays = new Map();
   private routeKeyById = new Map<string, string>();
   private routeKeyAliases = new Map<string, string>();
-  /** GTFS route_id → our key for SkyTrain lines (alerts). */
-  private railKeyById = new Map<string, string>();
+  /** GTFS route_id → our key, for bus routes and train lines (alerts). */
+  private alertKeyById = new Map<string, string>();
   private routesLoadedFrom: number | undefined;
+  /**
+   * GTFS trip_id → route_id, read when a positions poll has vehicles naming only their trip
+   * (Calgary Transit's), and again after the timetable changes; undefined until then.
+   */
+  private tripRoute: Map<string, string> | undefined;
+  /**
+   * Yesterday's and today's scheduled stop times, for trip updates that predict times rather than
+   * delays (delaysFromTimes); read when such a poll first comes, and again for a new day or timetable.
+   */
+  private stopTimes:
+    | {
+        today: ServiceDate;
+        data: Promise<Map<ServiceDate, Map<string, TripStopTimes>>>;
+      }
+    | undefined;
+  /** Where each stop is, by GTFS stop_id (frozen GPS checks). */
+  private stopAt = new Map<string, LonLat>();
+  /** Each bus's current run of repeated positions (packages/transit-core/src/rt/stale.ts); none until the config is read. */
+  private freeze: FreezeWatch<RtVehicle> | undefined;
   /** Each endpoint's pending poll (one per endpoint: a tick schedules the next). */
   private timers: Partial<Record<PollFeed, ReturnType<typeof setTimeout>>> = {};
   /** Polls under way, which `stop` waits for. */
@@ -126,6 +159,12 @@ export class FeedPoller {
     tripUpdates: 0,
     alerts: 0,
   };
+  /** Quick retries since the last poll that succeeded (config/server/server.json → pollRetry). */
+  private quickRetries: Record<PollFeed, number> = {
+    positions: 0,
+    tripUpdates: 0,
+    alerts: 0,
+  };
   upstreamCalls = 0;
   private ledger: RequestLedger;
   private nextPollAt: Partial<Record<PollFeed, number>> = {};
@@ -137,7 +176,7 @@ export class FeedPoller {
   constructor(opts: FeedPollerOptions) {
     this.opts = opts;
     this.feed = opts.feed;
-    this.cadence = cadence(opts.feed.realtime);
+    this.cadence = cadence(opts.feed.realtime, opts.feed.timezone);
     this.upstream = {
       name: opts.feed.name,
       rt: opts.feed.realtime,
@@ -145,11 +184,13 @@ export class FeedPoller {
     };
     this.recorder = new Recorder(
       opts.historyDir,
+      opts.feed.timezone,
       (t) => this.cadence.coverageGapMs(t),
       { emptyIsGap: true },
     );
     this.changes = new ServiceChanges(
       join(opts.historyDir, "changes"),
+      opts.feed.timezone,
       opts.record,
     );
     this.changes.setRouteKeyAliases(this.routeKeyAliases);
@@ -196,6 +237,9 @@ export class FeedPoller {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    this.freeze = new FreezeWatch(
+      (await readFeedConfig(this.feed.id)).rt.frozenGps,
+    );
     await this.loadRoutes();
     if (!this.polling) {
       if (this.opts.poll)
@@ -212,12 +256,18 @@ export class FeedPoller {
         last ?
           trackedOnly(last, this.routeKeyById, this.routeKeyAliases)
         : null;
+      // Freezes under way carry on from the recording; other runs began at an unknown time.
+      if (last && this.freeze) {
+        const lastReal = new Map(last.frozen?.map((v) => [v.id, v]));
+        for (const v of last.vehicles)
+          this.freeze.resume(v.id, v.ts, this.freezeFix(v), lastReal.get(v.id));
+      }
     }
     const now = Date.now();
     const s = this.schedule;
     this.log(
-      `polling ${this.feed.name} on a schedule (now every ${pollIntervalS(s, "positions", now)}s positions, `
-        + `${pollIntervalS(s, "tripUpdates", now)}s trip updates, ${pollIntervalS(s, "alerts", now)}s alerts; `
+      `polling ${this.feed.name} on a schedule (now every ${pollIntervalS(s, "positions", now, this.feed.timezone)}s positions, `
+        + `${pollIntervalS(s, "tripUpdates", now, this.feed.timezone)}s trip updates, ${pollIntervalS(s, "alerts", now, this.feed.timezone)}s alerts; `
         + `${this.ledger.count(now)}/${s.dailyCap} requests used in the last 24 h); recording to ${this.recorder.dir}`,
     );
     this.pollingSince = Date.now();
@@ -295,10 +345,11 @@ export class FeedPoller {
       this.capped = false;
       this.ledger.record(endpoint, now);
       this.upstreamCalls++;
-      let delay = pollIntervalS(s, endpoint, now) * 1000;
+      let delay = pollIntervalS(s, endpoint, now, this.feed.timezone) * 1000;
       try {
         const bytes = await fn();
         this.consecutiveErrors[endpoint] = 0;
+        this.quickRetries[endpoint] = 0;
         this.endpoints[endpoint] = { lastOkAt: now };
         record({
           ts: now,
@@ -306,14 +357,33 @@ export class FeedPoller {
           bytes: typeof bytes === "number" ? bytes : undefined,
         });
       } catch (e) {
-        const n = ++this.consecutiveErrors[endpoint];
         const error = e instanceof Error ? e.message : String(e);
         this.endpoints[endpoint] = {
           ...this.endpoints[endpoint],
           lastError: error,
         };
         record({ ts: now, error });
-        delay = Math.min(Math.max(300_000, delay), delay * 2 ** Math.min(4, n));
+        // A connection that failed is usually fine a few seconds later, and a file cut short whole in
+        // its next version; anything else, or one that keeps failing, backs off.
+        const retry = serverConfig.pollRetry;
+        const soonS =
+          e instanceof NetworkError ? retry.networkErrorS
+          : e instanceof UndecodableError ? retry.undecodableS
+          : undefined;
+        if (
+          soonS !== undefined
+          && this.quickRetries[endpoint] < retry.retries
+        ) {
+          this.quickRetries[endpoint]++;
+          delay = soonS * 1000;
+        } else {
+          this.quickRetries[endpoint] = 0;
+          const n = ++this.consecutiveErrors[endpoint];
+          delay = Math.min(
+            Math.max(300_000, delay),
+            delay * 2 ** Math.min(4, n),
+          );
+        }
         this.log(
           `${endpoint} poll failed (${error}); retrying in ${Math.round(delay / 1000)}s`,
         );
@@ -324,41 +394,46 @@ export class FeedPoller {
     schedule(
       last === undefined ?
         Date.now()
-      : last + pollIntervalS(s, endpoint, last) * 1000,
+      : last + pollIntervalS(s, endpoint, last, this.feed.timezone) * 1000,
     );
   }
 
   /**
-   * GTFS route_id → our route key, from every built version of the feed (route IDs can differ between
-   * versions). Reloaded whenever the feed's manifest changes, so routes added to the feed or its routes.json (and
+   * GTFS route_id → our route key, from every archived version of the feed (route IDs can differ between
+   * versions: routesByGtfsId). Reloaded whenever the feed's manifest changes, so routes added to the feed or its routes.json (and
    * rebuilt with `npm run data`) are picked up without restarting.
    */
   private async loadRoutes(): Promise<void> {
     try {
-      const manifestPath = feedPaths(this.feed.id).manifest;
-      const mtime = (await stat(manifestPath)).mtimeMs;
+      const mtime = (await stat(feedPaths(this.feed.id).manifest)).mtimeMs;
       if (mtime === this.routesLoadedFrom) return;
-      const manifest = JSON.parse(
-        await readFile(manifestPath, "utf8"),
-      ) as FeedManifest;
       const map = new Map<string, string>();
-      const rail = new Map<string, string>();
+      const alertKeys = new Map<string, string>();
+      for (const [id, r] of await routesByGtfsId(this.feed.id)) {
+        if (r.kind === "bus") map.set(id, r.key);
+        if (r.kind === "bus" || isTrainLine(r)) alertKeys.set(id, r.key);
+      }
+      // Existing recordings and saved alerts can use keys from older plans.
       const previousRoutes: { key: string; gtfsRouteId: string }[] = [];
       let currentRoutes: { key: string; gtfsRouteId: string }[] = [];
-      for (const f of manifest.feeds) {
-        const plan = JSON.parse(
-          await readFile(join(PUBLIC_DIR, f.path), "utf8"),
-        ) as Pick<ServicePlan, "routes">;
-        const versionRoutes: { key: string; gtfsRouteId: string }[] = [];
-        for (const r of plan.routes) {
-          for (const id of gtfsRouteIds(r)) {
-            if (r.kind === "bus") {
-              map.set(id, r.key);
-              versionRoutes.push({ key: r.key, gtfsRouteId: id });
-            }
-            if (r.kind === "skytrain") rail.set(id, r.key);
-          }
+      for (const f of (await readManifest(this.feed.id)).feeds) {
+        let plan: Pick<ServicePlan, "routes">;
+        try {
+          plan = JSON.parse(
+            await readFile(join(PUBLIC_DIR, f.path), "utf8"),
+          ) as Pick<ServicePlan, "routes">;
+        } catch {
+          // An archived version can have a GTFS zip but no retained plan.
+          continue;
         }
+        const versionRoutes = plan.routes.flatMap((r) =>
+          r.kind === "bus" ?
+            gtfsRouteIds(r).map((gtfsRouteId) => ({
+              key: r.key,
+              gtfsRouteId,
+            }))
+          : [],
+        );
         previousRoutes.push(...versionRoutes);
         currentRoutes = versionRoutes;
       }
@@ -366,10 +441,21 @@ export class FeedPoller {
         this.log(
           `timetable data changed: now tracking ${new Set(map.values()).size} bus routes`,
         );
-      this.routeKeyById = map;
       this.routeKeyAliases = routeKeyAliases(previousRoutes, currentRoutes);
       this.changes.setRouteKeyAliases(this.routeKeyAliases);
-      this.railKeyById = rail;
+      // Trip updates and alerts may name routes by their real-time ids (realtime.routeId).
+      this.routeKeyById = withRealtimeIds(map, this.feed.realtime.routeId);
+      this.alertKeyById = withRealtimeIds(
+        alertKeys,
+        this.feed.realtime.routeId,
+      );
+      this.tripRoute = undefined;
+      this.stopTimes = undefined;
+      // Fixes can report yesterday's trips' stops after midnight.
+      this.stopAt = await stopPositions(
+        this.feed.id,
+        addDays(localDate(Date.now(), this.feed.timezone), -1),
+      );
       this.routesLoadedFrom = mtime;
       // Filtered hours depend on the routes drawn (trackedOnly).
       this.historyCache.clear();
@@ -380,21 +466,70 @@ export class FeedPoller {
     }
   }
 
+  /** Reads `tripRoute` if it isn't read yet: the versions running yesterday and today (fixes after midnight report yesterday's trips). */
+  private async loadTripRoutes(): Promise<void> {
+    if (this.tripRoute) return;
+    try {
+      const today = localDate(Date.now(), this.feed.timezone);
+      this.tripRoute = await tripRoutes(this.feed.id, [
+        addDays(today, -1),
+        today,
+      ]);
+    } catch (e) {
+      this.tripRoute = new Map();
+      this.log(
+        `could not read trips (${e instanceof Error ? e.message : String(e)}); vehicles without a route_id are untracked`,
+      );
+    }
+  }
+
+  /** `stopTimes`, read if it isn't yet or is for another day; empty if the zips can't be read. */
+  private async scheduledStopTimes(): Promise<
+    Map<ServiceDate, Map<string, TripStopTimes>>
+  > {
+    const today = localDate(Date.now(), this.feed.timezone);
+    if (this.stopTimes?.today !== today) {
+      const t0 = Date.now();
+      const data = scheduledStopTimes(this.feed.id, [
+        addDays(today, -1),
+        today,
+      ]).then(
+        (m) => {
+          const trips = new Set([...m.values()].flatMap((d) => [...d.keys()]));
+          this.log(
+            `read ${trips.size} trips' scheduled stop times, to work out delays from predicted times (${Date.now() - t0} ms)`,
+          );
+          return m;
+        },
+        (e: unknown) => {
+          this.log(
+            `could not read scheduled stop times (${e instanceof Error ? e.message : String(e)}); buses whose trip updates give only times have no delay`,
+          );
+          return new Map<ServiceDate, Map<string, TripStopTimes>>();
+        },
+      );
+      this.stopTimes = { today, data };
+    }
+    return this.stopTimes.data;
+  }
+
   // --- polls ---
 
   private async pollAlerts(): Promise<void> {
-    const decoded = await fetchAlerts(this.upstream);
+    const decoded = await fetchAlerts(
+      this.upstream,
+      AbortSignal.timeout(serverConfig.fetchTimeoutS * 1000),
+    );
     await this.opts.store?.recordAlerts(this.feed.id, decoded);
-    await this.opts.onAlerts?.(decoded, this.railKeyById);
-    // Bus route alerts (e.g. detours), kept per day for playback.
-    const bus: Omit<RtRouteAlert, "seen">[] = [];
+    // Bus route alerts (e.g. detours) and train line alerts, kept per day for playback.
+    const alerts: Omit<RtRouteAlert, "seen">[] = [];
     for (const a of decoded) {
       const entities = a.entities.flatMap(({ routeId, ...rest }) => {
-        const routeKey = this.routeKeyById.get(routeId);
+        const routeKey = this.alertKeyById.get(routeId);
         return routeKey ? [{ routeKey, ...rest }] : [];
       });
       if (!entities.length) continue;
-      bus.push({
+      alerts.push({
         id: a.id,
         entities,
         stopIds: a.stopIds,
@@ -404,22 +539,35 @@ export class FeedPoller {
         description: a.description,
       });
     }
-    await this.changes.updateAlerts(bus);
+    await this.changes.updateAlerts(alerts);
   }
 
   private async pollTripUpdates(): Promise<number> {
-    const { delays, changes, trips, headerTs, bytes } = await fetchTripUpdates(
-      this.upstream,
-      AbortSignal.timeout(15_000),
-    );
+    const { delays, times, changes, trips, headerTs, bytes } =
+      await fetchTripUpdates(
+        this.upstream,
+        AbortSignal.timeout(serverConfig.fetchTimeoutS * 1000),
+      );
+    if (times.size)
+      delaysFromTimes(
+        delays,
+        times,
+        await this.scheduledStopTimes(),
+        this.feed.timezone,
+      );
     this.delays = delays;
     this.reportTripFeed(
       tripFeedSummary({ trips, headerTs, bytes }, this.busTrips, Date.now()),
     );
-    const today = localDate(Date.now());
+    const today = localDate(Date.now(), this.feed.timezone);
     const rows = changes.map((c) => ({
       tripId: c.tripId,
-      routeId: c.routeId,
+      routeId: resolveRouteId(
+        c.routeId,
+        c.tripId,
+        this.routeKeyById,
+        this.tripRoute,
+      ),
       date: c.startDate && isServiceDate(c.startDate) ? c.startDate : today,
       cancelled: c.cancelled,
       skippedStopIds: c.skippedStopIds,
@@ -464,16 +612,26 @@ export class FeedPoller {
     const fetchedAt = Date.now();
     const decoded = await fetchPositions(
       this.upstream,
-      AbortSignal.timeout(15_000),
+      AbortSignal.timeout(serverConfig.fetchTimeoutS * 1000),
     );
     const vehicles: RtVehicle[] = [];
     let onTrips = 0;
     let withDelay = 0;
+    /** Buses on a trip that the trip updates list, delay or not (for the log when coverage drops). */
+    let inDelays = 0;
     const busTrips = new Map<string, string | undefined>();
+    if (decoded.positions.some((p) => p.tripId && !p.routeId))
+      await this.loadTripRoutes();
     for (const p of decoded.positions) {
+      const routeId = resolveRouteId(
+        p.routeId,
+        p.tripId,
+        this.routeKeyById,
+        this.tripRoute,
+      );
       const routeKey =
-        (p.routeId ? this.routeKeyById.get(p.routeId) : undefined)
-        ?? untrackedRouteKey(p.routeId);
+        (routeId ? this.routeKeyById.get(routeId) : undefined)
+        ?? untrackedRouteKey(routeId);
       const v: RtVehicle = {
         id: p.vehicleId,
         routeKey,
@@ -490,13 +648,16 @@ export class FeedPoller {
       const delay = delayFor(this.delays, p.tripId, p.stopSeq);
       if (delay !== undefined) v.delay = delay;
       if (p.tripId) {
-        busTrips.set(p.tripId, p.routeId);
+        busTrips.set(p.tripId, routeId);
         onTrips++;
         if (delay !== undefined) withDelay++;
+        if (this.delays.has(p.tripId)) inDelays++;
       }
       vehicles.push(v);
     }
     const all: RtSnapshot = { fetchedAt, headerTs: decoded.headerTs, vehicles };
+    const frozen = this.watchFreezes(vehicles);
+    if (frozen.length) all.frozen = frozen;
     this.latest = trackedOnly(all);
     this.busTrips = busTrips;
     // Not before trip updates have been read at all (positions may come back first after a start).
@@ -510,6 +671,16 @@ export class FeedPoller {
       this.delayCoverage !== null
       && onTrips >= minBuses
       && this.delayCoverage < minCoverage;
+    // Logged as it drops and recovers, with what tells the causes apart: trips missing from the trip
+    // updates, or listed without a delay (predicted times that couldn't be matched to the timetable).
+    if (low !== (this.lowCoverageSince !== undefined)) {
+      const okAt = this.endpoints.tripUpdates.lastOkAt;
+      this.log(
+        low ?
+          `delay coverage low: ${withDelay} of ${onTrips} buses on trips have a delay; ${inDelays} of their trips are in the last trip updates (${this.delays.size} trips, ${okAt === undefined ? "no successful poll" : `polled ${Math.round((fetchedAt - okAt) / 1000)} s ago`})`
+        : `delay coverage back: ${withDelay} of ${onTrips} buses on trips have a delay`,
+      );
+    }
     this.lowCoverageSince =
       low ? (this.lowCoverageSince ?? fetchedAt) : undefined;
     if (this.opts.record) await this.recorder.record(all);
@@ -519,6 +690,8 @@ export class FeedPoller {
       decoded.headerTs,
       decoded.positions.map((p, i) => ({
         ...p,
+        routeId:
+          p.routeId ?? (p.tripId ? this.tripRoute?.get(p.tripId) : undefined),
         id: p.vehicleId,
         routeKey: isTracked(vehicles[i]!) ? vehicles[i]!.routeKey : undefined,
         ts: vehicles[i]!.ts,
@@ -526,6 +699,32 @@ export class FeedPoller {
       })),
     );
     return decoded.bytes;
+  }
+
+  /**
+   * Adds a poll's fixes to the freeze watch, and returns the last real fix of each bus whose
+   * position is now frozen (RtSnapshot.frozen).
+   */
+  private watchFreezes(vehicles: RtVehicle[]): RtVehicle[] {
+    const w = this.freeze;
+    if (!w) return [];
+    const out: RtVehicle[] = [];
+    for (const v of vehicles) {
+      w.add(v.id, v.ts, this.freezeFix(v), v);
+      const real = w.lastReal(v.id);
+      if (real) out.push(real);
+    }
+    return out;
+  }
+
+  private freezeFix(v: RtVehicle): FreezeFix {
+    return {
+      lat: v.lat,
+      lon: v.lon,
+      tripId: v.tripId,
+      stop: v.stopId,
+      stopAt: v.stopId ? this.stopAt.get(v.stopId) : undefined,
+    };
   }
 
   // --- what clients get ---
@@ -562,7 +761,7 @@ export class FeedPoller {
     if (live.error) vehicles.error = live.error;
     // Service changes for the dates the live view shows: today's and yesterday's (after midnight).
     const versions: Record<string, VersionPointer> = {};
-    const today = localDate(now);
+    const today = localDate(now, this.feed.timezone);
     for (const date of [addDays(today, -1), today]) {
       const { version } = await this.changes.versioned(date);
       versions[date] = {
@@ -631,7 +830,7 @@ export class FeedPoller {
   budgetStatus(now = Date.now()): ProviderStatus["budget"] {
     const s = this.schedule;
     const intervalsS = Object.fromEntries(
-      POLL_FEEDS.map((f) => [f, pollIntervalS(s, f, now)]),
+      POLL_FEEDS.map((f) => [f, pollIntervalS(s, f, now, this.feed.timezone)]),
     );
     const nextPollInS = Object.fromEntries(
       Object.entries(this.nextPollAt).map(([f, at]) => [

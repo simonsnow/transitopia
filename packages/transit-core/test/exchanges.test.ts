@@ -39,6 +39,9 @@ describe("isBay", () => {
     expect(bayNumber(named("Royal Oak Exch Bay H"))).toBe("H");
     expect(bayLabel(named("Langford Exch (Jacklin Rd) Bay D"))).toBe("Bay D");
     expect(bayLabel(named("Legislature Exch"))).toBe("Bay");
+    expect(bayLabel({ name: "Westbank Exch", code: "140213" })).toBe(
+      "Stop #140213",
+    );
     expect(baseName("Langford Exch (Jacklin Rd) Bay D")).toBe(
       "Langford Exchange",
     );
@@ -51,6 +54,20 @@ describe("isBay", () => {
     expect(baseName("Swartz Bay Ferry Terminal Bay A")).toBe(
       "Swartz Bay Ferry Terminal",
     );
+  });
+
+  it("reads Calgary's terminal stops", () => {
+    expect(isBay("Saddletowne Terminal Stop H")).toBe(true);
+    expect(isBay("North Pointe Terminal A")).toBe(true);
+    expect(isBay("North Pointe Terminal  I")).toBe(true);
+    expect(isBay("Bowness Terminal NW")).toBe(false);
+    expect(isBay("Hamptons Bus Terminal WB")).toBe(false);
+    expect(bayLabel(named("Saddletowne Terminal Stop H"))).toBe("Bay H");
+    expect(bayNumber(named("North Pointe Terminal  I"))).toBe("I");
+    expect(baseName("Saddletowne Terminal Stop H")).toBe(
+      "Saddletowne Terminal",
+    );
+    expect(baseName("North Pointe Terminal A")).toBe("North Pointe Terminal");
   });
 
   it("reads bay numbers", () => {
@@ -82,7 +99,7 @@ describe("busHubs", () => {
     routes: [
       { key: "99", kind: "bus" },
       { key: "R6", kind: "bus" },
-      { key: "expo", kind: "skytrain" },
+      { key: "expo", kind: "track" },
     ],
     stops: [
       stop("u7", "UBC Exchange @ Bay 7", -123.2475, 49.2676),

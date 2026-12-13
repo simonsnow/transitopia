@@ -47,6 +47,27 @@ function positionsFeed(tripIds: string[]): Uint8Array {
   ).finish();
 }
 
+/** A positions feed with one bus on trip t1 (route 6641) at a latitude, reporting a stop, at ts (s). */
+function busAt(lat: number, stopId: string, ts: number): Uint8Array {
+  return FeedMessage.encode(
+    FeedMessage.create({
+      header: { gtfsRealtimeVersion: "2.0", timestamp: ts },
+      entity: [
+        {
+          id: "v0",
+          vehicle: {
+            trip: { tripId: "t1", routeId: "6641" },
+            vehicle: { id: "bus0" },
+            position: { latitude: lat, longitude: -123.1 },
+            stopId,
+            timestamp: ts,
+          },
+        },
+      ],
+    }),
+  ).finish();
+}
+
 /** A trip-updates feed with one stop delay per trip. */
 function tripUpdatesFeed(tripIds: string[]): Uint8Array {
   return FeedMessage.encode(
@@ -379,6 +400,67 @@ describe("RtService", () => {
     expect(service.pollers.get("translink")!.budgetStatus().used24h).toBe(3);
   });
 
+  it("sends a frozen bus's last real fix with the live snapshot (#277)", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rt-test-"));
+    const t0 = Math.floor(Date.now() / 1000) - 600;
+    // Its GPS sticks at 49.26 from the second fix while its stop runs on 4.4 km north.
+    const fixes: [number, string][] = [
+      [49.25, "s0"],
+      [49.26, "s1"],
+      [49.26, "s1"],
+      [49.26, "s2"],
+      [49.26, "s3"],
+    ];
+    let polls = 0;
+    const upstream = vi.fn(async (url: string | URL) => {
+      if (!/gtfsposition/.test(String(url))) return feedResponse(emptyFeed());
+      const k = Math.min(polls++, fixes.length - 1);
+      return feedResponse(busAt(fixes[k]![0], fixes[k]![1], t0 + k * 30));
+    });
+    vi.stubGlobal("fetch", upstream);
+    service = new RtService({
+      historyDir: dir,
+      record: false,
+      log: () => {},
+      apiKey: "test-key",
+      aisApiKey: null,
+      dispatch: false,
+    });
+    await service.start();
+    await vi.waitFor(() => expect(latest(service!)).not.toBeNull());
+    const poller = service.pollers.get("translink") as unknown as {
+      routeKeyById: Map<string, string>;
+      stopAt: Map<string, [number, number]>;
+      pollPositions(): Promise<number>;
+    };
+    poller.routeKeyById = new Map([["6641", "translink:099"]]);
+    poller.stopAt = new Map([
+      ["s1", [-123.1, 49.2601]],
+      ["s2", [-123.1, 49.3]],
+      ["s3", [-123.1, 49.31]],
+    ]);
+    const live = async () => {
+      const r = await service!.handle(
+        "/feeds/translink/live",
+        new URLSearchParams(),
+      );
+      const body = JSON.parse(String(r.body)) as LiveResponse;
+      const v = body.sources["vehicles"];
+      return v?.kind === "vehicles" ? v.data : null;
+    };
+    while (polls < 3) await poller.pollPositions();
+    // Standing, as far as anyone can tell yet.
+    expect((await live())?.f).toBeUndefined();
+    await poller.pollPositions();
+    // Given away: its last real fix is the run's first.
+    const frozen = (await live())?.f;
+    expect(frozen?.map((r) => [r[0], r[4], r[7], r[9]])).toEqual([
+      ["bus0", 49.26, (t0 + 30) * 1000, "s1"],
+    ]);
+    await poller.pollPositions();
+    expect((await live())?.f).toEqual(frozen);
+  });
+
   it("keeps one pending timer per feed however long it polls", async () => {
     dir = await mkdtemp(join(tmpdir(), "rt-test-"));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -407,6 +489,138 @@ describe("RtService", () => {
     } finally {
       vi.useRealTimers();
       // Including the last poll's writes, before the directory goes.
+      await service?.stop();
+    }
+  });
+
+  it("retries a poll that failed to connect soon, and names the cause", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rt-test-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      // Undici's connect timeout, as data.calgary.ca's dropped SYNs cause it.
+      const connectTimeout = Object.assign(
+        new Error(
+          "Connect Timeout Error (attempted address: example.org:443, timeout: 10000ms)",
+        ),
+        { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" },
+      );
+      const tripUpdateCalls: number[] = [];
+      let failures = 2;
+      const upstream = vi.fn(async (url: string | URL) => {
+        if (!/gtfsrealtime/.test(String(url))) return feedResponse(emptyFeed());
+        tripUpdateCalls.push(Date.now());
+        if (failures-- > 0)
+          throw new TypeError("fetch failed", { cause: connectTimeout });
+        return feedResponse(tripUpdatesFeed(["t1"]));
+      });
+      vi.stubGlobal("fetch", upstream);
+      const logs: string[] = [];
+      service = new RtService({
+        historyDir: dir,
+        record: false,
+        log: (m) => logs.push(m),
+        apiKey: "test-key",
+        dispatch: false,
+      });
+      await service.start();
+      const poller = service.pollers.get("translink")!;
+      const endpoints = () =>
+        poller["endpoints"] as Record<
+          string,
+          { lastOkAt?: number; lastError?: string }
+        >;
+      for (let s = 0; s < 30; s++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.allSettled(poller["inFlight"]);
+      }
+      // Quick retries (config/server/server.json → pollRetry), the second succeeding.
+      expect(tripUpdateCalls).toHaveLength(3);
+      expect(tripUpdateCalls[2]! - tripUpdateCalls[0]!).toBeLessThan(15_000);
+      expect(endpoints().tripUpdates?.lastOkAt).toBe(tripUpdateCalls[2]);
+      expect(endpoints().tripUpdates?.lastError).toBeUndefined();
+      expect(logs.join("\n")).toContain(
+        "fetch failed (UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error",
+      );
+      expect(logs.join("\n")).not.toContain("test-key");
+    } finally {
+      vi.useRealTimers();
+      await service?.stop();
+    }
+  });
+
+  it("backs off once quick retries run out", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rt-test-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const tripUpdateCalls: number[] = [];
+      const upstream = vi.fn(async (url: string | URL) => {
+        if (!/gtfsrealtime/.test(String(url))) return feedResponse(emptyFeed());
+        tripUpdateCalls.push(Date.now());
+        throw new TypeError("fetch failed");
+      });
+      vi.stubGlobal("fetch", upstream);
+      service = new RtService({
+        historyDir: dir,
+        record: false,
+        log: () => {},
+        apiKey: "test-key",
+        dispatch: false,
+      });
+      await service.start();
+      const poller = service.pollers.get("translink")!;
+      for (let s = 0; s < 60; s++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.allSettled(poller["inFlight"]);
+      }
+      // The first poll and three quick retries, then no more for at least the normal interval.
+      expect(tripUpdateCalls).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+      await service?.stop();
+    }
+  });
+
+  it("retries a file cut short after its next version is up", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rt-test-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      // Cut at a 4 KiB boundary inside a message, as Calgary's are.
+      const whole = tripUpdatesFeed(
+        Array.from({ length: 400 }, (_, i) => `t${i}`),
+      );
+      const cut = whole.subarray(0, 4096);
+      const tripUpdateCalls: number[] = [];
+      const upstream = vi.fn(async (url: string | URL) => {
+        if (!/gtfsrealtime/.test(String(url))) return feedResponse(emptyFeed());
+        tripUpdateCalls.push(Date.now());
+        return feedResponse(tripUpdateCalls.length < 3 ? cut : whole);
+      });
+      vi.stubGlobal("fetch", upstream);
+      const logs: string[] = [];
+      service = new RtService({
+        historyDir: dir,
+        record: false,
+        log: (m) => logs.push(m),
+        apiKey: "test-key",
+        dispatch: false,
+      });
+      await service.start();
+      const poller = service.pollers.get("translink")!;
+      for (let s = 0; s < 60; s++) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await Promise.allSettled(poller["inFlight"]);
+      }
+      expect(tripUpdateCalls).toHaveLength(3);
+      expect(tripUpdateCalls[1]! - tripUpdateCalls[0]!).toBe(15_000);
+      expect(tripUpdateCalls[2]! - tripUpdateCalls[1]!).toBe(15_000);
+      const endpoints = poller["endpoints"] as Record<
+        string,
+        { lastOkAt?: number }
+      >;
+      expect(endpoints.tripUpdates?.lastOkAt).toBe(tripUpdateCalls[2]);
+      expect(logs.join("\n")).toContain("4096 bytes that don't decode");
+    } finally {
+      vi.useRealTimers();
       await service?.stop();
     }
   });

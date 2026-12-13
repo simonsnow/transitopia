@@ -18,7 +18,7 @@ import { REVENUE_KIND_PENALTY, routePattern } from "../infra/patterns.ts";
 import type { PlatformAssignment } from "../infra/platforms.ts";
 import type { PreparedPlan, PreparedTrip } from "../schedule/engine.ts";
 import {
-  kinematicsFor,
+  trackKinematics,
   minLegTime,
   type KinematicsConfig,
 } from "./kinematics.ts";
@@ -32,6 +32,7 @@ import type {
 } from "./types.ts";
 import type { SegmentKind } from "../infra/types.ts";
 import type { PlanStop } from "../plan/types.ts";
+import { stationKeys } from "../plan/stations.ts";
 
 export interface OperationsConfig {
   fleets: { groups: string[][] };
@@ -44,7 +45,6 @@ export interface OperationsConfig {
     speedFactor: number;
     unloadS: number;
     reversalS: number;
-    blockBonusS: number;
   };
   yard: {
     maxDeadheadM: number;
@@ -53,6 +53,13 @@ export interface OperationsConfig {
     runIntoYardM: number;
     againstTrafficPenalty: number;
   };
+  /**
+   * How many cars each run has, where trains vary (the CTrain's 3 and 4): `peakCars` for a run with
+   * a trip departing in a weekday peak (`peaks`: [from, to] in seconds since the service day's
+   * start), else `cars`. Without it, runs' consists are unknown and trains are their line's length.
+   */
+  consists?:
+    { cars: number; peakCars: number; peaks: [number, number][] } | undefined;
 }
 
 interface TripInfo {
@@ -119,18 +126,8 @@ function reversePath(p: Path): Path {
 const lengthOf = (pieces: PathPiece[]) =>
   pieces.reduce((s, p) => s + Math.abs(p.to - p.from), 0);
 
-/** Track out of service for part of a day (a disruption): trips of `patterns` route around it. */
-export interface Closure {
-  segs: Set<string>;
-  /** Service-day seconds. */
-  from: number;
-  to: number;
-  patterns: Set<number>;
-}
-
 export interface BuildInput {
   graph: TrackGraph;
-  closures?: Closure[];
   pp: PreparedPlan;
   platforms: Map<string, PlatformAssignment>;
   /** Per-pattern platform positions from role-based rules. */
@@ -148,16 +145,11 @@ export function buildMovements({
   services,
   ops,
   kin,
-  closures = [],
 }: BuildInput): MovementsFile {
-  /** Track closed at service time t (disruptions), and a cache-key tag for it. */
-  const closedAt = (t: number): { closed?: Set<string>; tag: string } => {
-    const i = closures.findIndex((c) => t >= c.from && t <= c.to);
-    return i < 0 ? { tag: "" } : { closed: closures[i]!.segs, tag: `c${i}|` };
-  };
   const plan = pp.plan;
+  const kinOf = trackKinematics(kin, plan.routes);
   const railRoutes = new Set(
-    plan.routes.filter((r) => r.kind === "skytrain").map((r) => r.key),
+    plan.routes.filter((r) => r.kind === "track").map((r) => r.key),
   );
   const fleetOf = new Map<string, number>();
   ops.fleets.groups.forEach((grp, i) => grp.forEach((l) => fleetOf.set(l, i)));
@@ -199,15 +191,7 @@ export function buildMovements({
   const patternsOut: MovementsFile["patterns"] = {};
   for (const p of plan.patterns) {
     if (!railRoutes.has(p.route)) continue;
-    const closure = closures.find((c) => c.patterns.has(p.id));
-    const r = routePattern(
-      g,
-      plan,
-      platforms,
-      p,
-      patternPositions,
-      closure?.segs,
-    );
+    const r = routePattern(g, plan, platforms, p, patternPositions);
     if (r.failures.length) continue;
     patternRoutes.set(p.id, r);
     patternsOut[p.id] = { hops: r.hops.map((h) => addPath(h!.pieces)) };
@@ -230,8 +214,7 @@ export function buildMovements({
   };
 
   // --- trips ---
-  const stationOf = (si: number) =>
-    plan.stops[si]!.parent ?? plan.stops[si]!.name.replace(/\s*@.*$/, "");
+  const stationOf = stationKeys(plan);
   const trips: TripInfo[] = [];
   let unplaced = 0;
   for (const service of services) {
@@ -265,12 +248,10 @@ export function buildMovements({
   const pk = (p: TrackPos) => `${p.seg}@${p.offset.toFixed(1)}`;
   const tbCache = new Map<string, Path | null>();
   const turnback = (a: TripInfo, d: TripInfo): Path | null => {
-    const { closed, tag } = closedAt(a.arr);
-    const key = `${tag}${pk(a.pos1)}|${a.dir1}|${pk(d.pos0)}|${d.dir0}`;
+    const key = `${pk(a.pos1)}|${a.dir1}|${pk(d.pos0)}|${d.dir0}`;
     let r = tbCache.get(key);
     if (r !== undefined) return r;
     r = g.route(a.pos1, d.pos0, {
-      ...(closed ? { closed } : {}),
       fromDir: a.dir1,
       toDir: d.dir0,
       allowReversals: true,
@@ -287,18 +268,11 @@ export function buildMovements({
    * Path from a platform to the nearest yard (for pull-ins), extended into the yard. `reversed`: the
    * path will be run backwards (a pull-out), so traffic direction is judged the other way round.
    */
-  const toYard = (
-    pos: TrackPos,
-    dir: Dir,
-    reversed = false,
-    at = -1,
-  ): Path | null => {
-    const { closed, tag } = closedAt(at);
-    const key = `${tag}${pk(pos)}|${dir}|${reversed}`;
+  const toYard = (pos: TrackPos, dir: Dir, reversed = false): Path | null => {
+    const key = `${pk(pos)}|${dir}|${reversed}`;
     let r = yardCache.get(key);
     if (r !== undefined) return r;
     r = g.route(pos, null, {
-      ...(closed ? { closed } : {}),
       fromDir: dir,
       allowReversals: true,
       allowReverseAtStart: true,
@@ -337,7 +311,7 @@ export function buildMovements({
     path: Path,
     kind: MoveKind = "turnback",
   ) => {
-    const k = kinematicsFor(kin, "skytrain", line);
+    const k = kinOf(line);
     const subs = splitAtReversals(path.pieces);
     const moving = subs.reduce(
       (s, sub) => s + minLegTime(lengthOf(sub), k, speedFactorFor(kind)),
@@ -352,8 +326,7 @@ export function buildMovements({
     const r = patternRoutes.get(d.t.pattern.id)!;
     const second = r.positions[1]!;
     const dir = -a.dir1 as Dir;
-    const { closed, tag } = closedAt(a.arr);
-    const key = `${tag}${pk(a.pos1)}|${dir}|${pk(second)}`;
+    const key = `${pk(a.pos1)}|${dir}|${pk(second)}`;
     let p = berthCache.get(key);
     if (p !== undefined) return p;
     p = g.route(a.pos1, second, {
@@ -361,7 +334,6 @@ export function buildMovements({
       allowReversals: false,
       maxLength: 12_000,
       kindPenalty: REVENUE_KIND_PENALTY,
-      ...(closed ? { closed } : {}),
     });
     if (p && p.reversals > 0) p = null;
     berthCache.set(key, p);
@@ -578,7 +550,7 @@ export function buildMovements({
     window: { start: number; end: number },
     anchor: "start" | "end",
   ) => {
-    const k = kinematicsFor(kin, "skytrain", line);
+    const k = kinOf(line);
     const subs = splitAtReversals(path.pieces);
     const times = subs.map((s) =>
       minLegTime(lengthOf(s), k, speedFactorFor(kind)),
@@ -657,26 +629,18 @@ export function buildMovements({
     string,
     { from: number; to: number; offset: number }[]
   >();
-  const trainLen = (line: string) =>
-    kinematicsFor(kin, "skytrain", line).length;
+  const trainLen = (line: string) => kinOf(line).length;
   const isFree = (pos: TrackPos, from: number, to: number, len: number) =>
     !(occupied.get(pos.seg) ?? []).some(
       (o) =>
         o.from < to && from < o.to && Math.abs(o.offset - pos.offset) < len,
     );
-  const noRev = (
-    a: TrackPos,
-    dir: Dir | undefined,
-    b: TrackPos,
-    at: number,
-  ) => {
-    const { closed } = closedAt(at);
+  const noRev = (a: TrackPos, dir: Dir | undefined, b: TrackPos) => {
     const p = g.route(a, b, {
       fromDir: dir,
       allowReversals: false,
       maxLength: 12_000,
       kindPenalty: REVENUE_KIND_PENALTY,
-      ...(closed ? { closed } : {}),
     });
     return p && p.reversals === 0 ? p : null;
   };
@@ -706,14 +670,9 @@ export function buildMovements({
         chosen = { pos, arriveDir: a.dir1, departDir: defaultDepart };
         break;
       }
-      const inHop = noRev(
-        ra.positions[n - 2]!,
-        ra.hops[n - 2]!.startDir,
-        pos,
-        a.arr,
-      );
+      const inHop = noRev(ra.positions[n - 2]!, ra.hops[n - 2]!.startDir, pos);
       if (!inHop) continue;
-      const outHop = noRev(pos, -inHop.endDir as Dir, rd.positions[1]!, a.arr);
+      const outHop = noRev(pos, -inHop.endDir as Dir, rd.positions[1]!);
       if (!outHop) continue;
       chosen = {
         pos,
@@ -746,6 +705,22 @@ export function buildMovements({
   const starts = trips
     .filter((t) => !hasPrev.has(t))
     .sort((a, b) => a.dep - b.dep);
+  // Weekday files get peak consists: a service running on a weekday by the calendar.
+  const weekday = plan.calendar.calendar.some(
+    (c) => services.has(c.serviceId) && c.days.slice(0, 5).some(Boolean),
+  );
+  const consistOf = (deps: number[]): Run["consist"] =>
+    ops.consists && {
+      cars:
+        (
+          weekday
+          && deps.some((d) =>
+            ops.consists!.peaks.some(([a, b]) => d >= a && d < b),
+          )
+        ) ?
+          ops.consists.peakCars
+        : ops.consists.cars,
+    };
   let runNo = 0;
   for (const first of starts) {
     const events: RunEvent[] = [];
@@ -755,7 +730,7 @@ export function buildMovements({
       events,
     };
     // Pull-out: nearest yard behind the first platform, reversed.
-    const back = toYard(first.pos0, -first.dir0 as Dir, true, first.dep);
+    const back = toYard(first.pos0, -first.dir0 as Dir, true);
     const readyAt = first.dep - ops.yard.pullOutLeadS;
     if (back) {
       const out = reversePath(back);
@@ -773,7 +748,9 @@ export function buildMovements({
 
     let cur: TripInfo | undefined = first;
     let berth: Berth | undefined;
+    const deps: number[] = [];
     while (cur) {
+      deps.push(cur.dep);
       const link = next.get(cur);
       const visit = visits.get(cur);
       events.push({
@@ -828,7 +805,7 @@ export function buildMovements({
     }
     // Pull-in after the last trip.
     const last = cur!;
-    const inPath = toYard(last.pos1, last.dir1, false, last.arr);
+    const inPath = toYard(last.pos1, last.dir1, false);
     const unloadEnd = last.arr + ops.turnback.unloadS;
     hold(events, last.arr, unloadEnd, last.pos1, last.dir1);
     if (inPath) {
@@ -842,6 +819,8 @@ export function buildMovements({
       );
       run.toYard = inPath.pieces[inPath.pieces.length - 1]!.seg;
     }
+    const consist = consistOf(deps);
+    if (consist) run.consist = consist;
     runs.push(run);
   }
 

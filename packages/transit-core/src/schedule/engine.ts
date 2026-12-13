@@ -2,6 +2,7 @@
 // "estimated" layer for every mode; SkyTrain will switch to track-level movements (packages/transit-core/DESIGN.md#movements-and-playback),
 // and buses overlay real-time observations on top (§4.5).
 
+import { stationOfStop } from "../plan/stations.ts";
 import { timetableLabel } from "../plan/display.ts";
 import {
   bearingDeg,
@@ -53,6 +54,8 @@ export interface VehicleState {
   status: VehicleStatus;
   /** Stop the vehicle is at (dwell/layover) or heading to (moving). */
   stopName?: string | undefined;
+  /** That stop's GTFS stop_id (in its feed's plan). */
+  stopId?: string | undefined;
   provenance: Provenance;
   source: string;
   /** Caveat about this position or its data, shown in the inspect panel. */
@@ -241,6 +244,7 @@ function prepareService(
     if (!b) byBlock.set(t.vehicleId, (b = []));
     b.push(t);
   }
+  const stationOf = stationOfStop(plan);
   for (const b of byBlock.values()) {
     for (let i = 0; i + 1 < b.length; i++) {
       const cur = b[i]!;
@@ -252,7 +256,7 @@ function prepareService(
       if (
         gap >= 0
         && gap <= MAX_LAYOVER_S
-        && sameStation(lastStop, firstStop)
+        && sameStation(lastStop, firstStop, stationOf)
       ) {
         cur.visibleUntil = next.trip.start;
         cur.next = next;
@@ -339,10 +343,16 @@ function retime(
   }
 }
 
-export function sameStation(a: PlanStop, b: PlanStop): boolean {
+export function sameStation(
+  a: PlanStop,
+  b: PlanStop,
+  stationOf: (stopId: string) => string | undefined = () => undefined,
+): boolean {
+  const station = stationOf(a.id);
   return (
     a.id === b.id
     || (a.parent !== undefined && a.parent === b.parent)
+    || (station !== undefined && station === stationOf(b.id))
     || a.name === b.name
   );
 }
@@ -760,6 +770,7 @@ function positionOnTrip(
     speed,
     status,
     stopName: stop?.name,
+    stopId: stop?.id,
     provenance: "estimated",
     source: timetableLabel(pp.plan),
     serviceDate,

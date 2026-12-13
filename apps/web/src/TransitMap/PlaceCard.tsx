@@ -15,6 +15,7 @@ import {
 } from "@transitopia/transit-core/plan/types.ts";
 import { bayLabel } from "@transitopia/transit-core/plan/exchanges.ts";
 import { creditsFor, legendsFor } from "@transitopia/shared/datasets.ts";
+import { transitApi } from "../config.ts";
 
 import {
   CardSection,
@@ -26,7 +27,13 @@ import {
 } from "../components/InfoCard.tsx";
 import { Menu, type MenuItem } from "../components/Menu.tsx";
 import type { IconId } from "../components/Icon.tsx";
-import { clockMinutes, timeState, toHeadsign } from "./format.ts";
+import {
+  cardClock,
+  cardMinutes,
+  timeState,
+  toHeadsign,
+  type CardClock,
+} from "./format.ts";
 import {
   badge,
   RouteBadge,
@@ -35,6 +42,8 @@ import {
   type RouteColors,
 } from "./RouteBadge.tsx";
 import { bandOf, waitText } from "./frequency.ts";
+import { PlaceChip } from "./PlaceChip.tsx";
+import { AlertsSection } from "./Alerts.tsx";
 
 /** "Eastbound E Hastings St @ Main St" → ["Eastbound", "E Hastings St @ Main St"]. */
 function splitDirection(name: string): [string | undefined, string] {
@@ -56,9 +65,9 @@ function timeText(
   now: number,
   live: boolean,
   first: boolean,
-  tz: string,
+  clock: CardClock,
 ) {
-  if (!live) return clockMinutes(d.t, tz);
+  if (!live) return cardMinutes(d.t, clock);
   const m = Math.max(0, Math.round((d.t - now) / 60_000));
   if (m === 0) return "Now";
   return first ? `${m} min` : `${m}m`;
@@ -115,17 +124,17 @@ const GroupRow: React.FC<{
   group: PlaceGroup;
   now: number;
   live: boolean;
-  /** The time zone times are shown in (the snapshot's). */
-  tz: string;
+  /** The zone clock times are shown in (the place's). */
+  clock: CardClock;
   items: MenuItem[];
   colors: (r: PlanRoute) => RouteColors;
-}> = ({ group, now, live, tz, items, colors }) => {
+}> = ({ group, now, live, clock, items, colors }) => {
   const [first, ...rest] = group.departures;
   const cancelled = group.departures.filter((d) => d.cancelled);
   const note = [
     platformsText(group.platforms, group.route.mode === "bus"),
     cancelled.length ?
-      `${cancelled.map((d) => clockMinutes(d.sched, tz)).join(", ")} cancelled`
+      `${cancelled.map((d) => cardMinutes(d.sched, clock)).join(", ")} cancelled`
     : "",
   ]
     .filter(Boolean)
@@ -137,7 +146,7 @@ const GroupRow: React.FC<{
       {d.cancelled ? null : (
         <TimeMark mark={markOf(d, live)} size={isFirst ? "md" : "sm"} />
       )}
-      {timeText(d, now, live, isFirst, tz)}
+      {timeText(d, now, live, isFirst, clock)}
     </span>
   );
   const content = (
@@ -328,6 +337,7 @@ const DepartureList: React.FC<{
   parentOf: (s: Shared) => Shared | undefined;
   empty: string;
   snap: TransitSnapshot;
+  clock: CardClock;
   itemsFor: (g: PlaceGroup) => MenuItem[];
   sharedItems: (s: Shared) => MenuItem[];
   colors: (r: PlanRoute) => RouteColors;
@@ -338,6 +348,7 @@ const DepartureList: React.FC<{
   parentOf,
   empty,
   snap,
+  clock,
   itemsFor,
   sharedItems,
   colors,
@@ -372,7 +383,7 @@ const DepartureList: React.FC<{
       group={g}
       now={snap.t}
       live={snap.live}
-      tz={snap.timezone}
+      clock={clock}
       items={itemsFor(g)}
       colors={colors}
     />
@@ -423,12 +434,58 @@ const DepartureList: React.FC<{
   );
 };
 
+/**
+ * A stop's numbers on its sign: "Stop #50913", or for a stop several operators serve, each with
+ * its operator ("Stop #120092 (BC Transit), #60979 (TransLink)", docs/DESIGN.md#shared-stops).
+ */
+export function stopNumbers(codes: PlaceSnapshot["codes"]): string | undefined {
+  if (!codes.length) return undefined;
+  const named = new Set(codes.map((c) => c.agency)).size > 1;
+  return `Stop ${codes
+    .map((c) => `#${c.code}${named && c.agency ? ` (${c.agency})` : ""}`)
+    .join(", ")}`;
+}
+
+/**
+ * A stop's OpenStreetMap node, from its osm-node ref in the registry (docs/DESIGN.md#osm-bus-stops),
+ * asked of the feature resolver when its card opens: undefined until it answers, and without one.
+ */
+function useOsmNode(feature: string | undefined): string | undefined {
+  const [found, setFound] = React.useState<{
+    feature: string;
+    node?: string;
+  }>();
+  React.useEffect(() => {
+    if (!feature || !transitApi) return;
+    let cancelled = false;
+    fetch(`${transitApi}features/${encodeURIComponent(feature)}`)
+      .then((r) =>
+        r.ok ? (r.json() as Promise<{ refs?: string[] }>) : undefined,
+      )
+      .then((f) => {
+        const ref = f?.refs?.find((r) => r.startsWith(OSM_NODE));
+        if (!cancelled)
+          setFound(
+            ref ? { feature, node: ref.slice(OSM_NODE.length) } : { feature },
+          );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [feature]);
+  return found && found.feature === feature ? found.node : undefined;
+}
+const OSM_NODE = "osm-node:";
+
 const PlaceCardBody: React.FC<{
   engine: TransitEngine;
   snap: TransitSnapshot;
   place: PlaceSnapshot;
 }> = ({ engine, snap, place }) => {
+  const osmNode = useOsmNode(place.feature);
   const state = timeState(snap);
+  const clock = cardClock(snap.t, place.timezone, snap.timezone);
   const colors = routeColorsFor(engine);
   const station = place.kind === "station";
   const exchange = place.kind === "exchange";
@@ -436,10 +493,17 @@ const PlaceCardBody: React.FC<{
   const railRoutes = place.routes.filter((r) => !isBus(r));
   const rail = railRoutes.length > 0;
   const [direction, stopName] = splitDirection(place.name);
+  // A bay by its number ("Bay 7"); one whose name has none ("Westbank Exch") by its name, since its
+  // stop number is under the title.
+  const bayName =
+    place.partOf ?
+      bayLabel({ name: place.name, platform: place.platform })
+    : undefined;
+  const bay = bayName === "Bay" ? undefined : bayName;
   const title =
     station ? stationName(place.name)
     : exchange ? place.name
-    : place.partOf ? bayLabel(place)
+    : bay !== undefined ? bay
     : stopName;
   const mainRoute = railRoutes[0];
   const realtime = place.groups.some((g) =>
@@ -497,7 +561,7 @@ const PlaceCardBody: React.FC<{
         id: "vehicle",
         label: `View ${VEHICLE[kind].noun}`,
         icon: VEHICLE[kind].icon,
-        note: `${toHeadsign(g.headsign)} · ${timeText(next, snap.t, snap.live, true, snap.timezone)}`,
+        note: `${toHeadsign(g.headsign)} · ${timeText(next, snap.t, snap.live, true, clock)}`,
         onSelect: () => engine.open({ vehicle }, title),
       });
     }
@@ -522,16 +586,6 @@ const PlaceCardBody: React.FC<{
       icon: "crosshair",
       onSelect: () => engine.locateSelected(),
     },
-    ...(place.partOf ?
-      [
-        {
-          id: "part-of",
-          label: `All of ${stationName(place.partOf.name)}`,
-          icon: place.partOf.kind === "station" ? "station" : "bus-stop",
-          onSelect: go(place.partOf),
-        } satisfies CardAction,
-      ]
-    : []),
     ...place.bays.map((b): CardAction => ({
       id: `bay-${b.id}`,
       label: `Only ${b.label}`,
@@ -552,12 +606,13 @@ const PlaceCardBody: React.FC<{
         `Bus bay · ${stationName(place.partOf.name)}`
       : `Bus stop${direction ? ` · ${direction}` : ""}`
     : railRoutes.every((r) => r.mode === "skytrain") ? "SkyTrain station"
+    : railRoutes.every((r) => r.mode === "light-rail") ? "Light rail station"
     : railRoutes.every((r) => r.mode === "ferry") ? "Ferry terminal"
     : "Station";
   const when = (noun: string) =>
     snap.live ?
       `Next ${noun}`
-    : `${noun[0]!.toUpperCase()}${noun.slice(1)} after ${clockMinutes(snap.t, snap.timezone)}`;
+    : `${noun[0]!.toUpperCase()}${noun.slice(1)} after ${cardMinutes(snap.t, clock)}`;
   return (
     <InfoCard
       tile={
@@ -572,10 +627,9 @@ const PlaceCardBody: React.FC<{
       eyebrow={eyebrow}
       title={title}
       subtitle={
-        station ? railRoutes.map((r) => r.label).join(" · ")
-        : place.code ?
-          `Stop #${place.code}`
-        : undefined
+        station ?
+          railRoutes.map((r) => r.label).join(" · ")
+        : stopNumbers(place.codes)
       }
       status={
         state.future ?
@@ -621,8 +675,34 @@ const PlaceCardBody: React.FC<{
               {l}
             </p>
           ))}
+          {osmNode ?
+            <a
+              href={`https://www.openstreetmap.org/node/${osmNode}`}
+              target="_blank"
+              rel="noreferrer"
+              className="mt-1 inline-block font-bold text-(--card-link)">
+              View or edit on OpenStreetMap
+            </a>
+          : null}
         </>
       }>
+      {place.partOf ?
+        <CardSection title="Part of">
+          <PlaceChip
+            className="py-1.5"
+            place={place.partOf}
+            label={stationName(place.partOf.name)}
+            onOpen={(p) => go(p)()}
+          />
+        </CardSection>
+      : null}
+      <AlertsSection
+        engine={engine}
+        snap={snap}
+        alerts={place.alerts}
+        title="Alerts"
+        showLines={railRoutes.length > 1}
+      />
       {sections.map((x) => (
         <DepartureList
           key={x.kind}
@@ -631,6 +711,7 @@ const PlaceCardBody: React.FC<{
           )}
           groups={x.groups}
           shared={x.shared}
+          clock={clock}
           parentOf={(s) =>
             s.within === undefined ? undefined : place.shared[s.within]
           }

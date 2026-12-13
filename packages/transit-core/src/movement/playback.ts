@@ -4,6 +4,7 @@
 
 import { timetableLabel } from "../plan/display.ts";
 import type { LonLat } from "../geo.ts";
+import type { PlanStop, RouteMode } from "../plan/types.ts";
 import type { Dir, TrackGraph, TrackPos } from "../infra/graph.ts";
 import type {
   PreparedPlan,
@@ -12,7 +13,8 @@ import type {
 } from "../schedule/engine.ts";
 import {
   distanceAt,
-  kinematicsFor,
+  trackKinematics,
+  withConsist,
   solveLeg,
   speedAt,
   type Kinematics,
@@ -93,7 +95,7 @@ interface TrainAt {
   /** Its trip's headsign, or what it's doing out of service. */
   headsign: string;
   /** The stop it's at or heading for. */
-  stopName?: string | undefined;
+  stop?: PlanStop | undefined;
   /** The trip it's running (none out of service: the run's line is its route). */
   trip?: { id: string; routeKey: string } | undefined;
 }
@@ -111,6 +113,9 @@ export class TrainPlayback {
   private runs: PreparedRun[];
   private legCache = new Map<string, LegProfile>();
   private kin: (line: string) => Kinematics;
+  /** A line's mode, which its trains are drawn and named as (`skytrain`, `light-rail`). */
+  private modeOf = (line: string): RouteMode =>
+    this.pp.routes.get(line)?.mode ?? "skytrain";
   /** Per parked train (by index): the track it stands on, found once (null: none nearby). */
   private parkedTrack = new Map<number, TrackPos | null>();
   /** VehicleState.source of every estimated train. */
@@ -132,7 +137,7 @@ export class TrainPlayback {
     this.pp = pp;
     this.g = g;
     this.opts = opts;
-    this.kin = (line) => kinematicsFor(kin, "skytrain", line);
+    this.kin = trackKinematics(kin, pp.plan.routes);
     this.source = `${timetableLabel(pp.plan)} + run inference`;
     this.paths = file.paths.map((packed) => {
       const segs: string[] = [];
@@ -151,7 +156,7 @@ export class TrainPlayback {
     });
     this.runs = file.runs
       .map((run) => {
-        const k = kinematicsFor(kin, "skytrain", run.line);
+        const k = withConsist(this.kin(run.line), run.consist);
         const events: TimedEvent[] = run.events.map((e) => {
           if (e.k !== "trip") return { e, t0: e.t0, t1: e.t1 };
           const t = pp.tripIndex.get(e.trip);
@@ -195,7 +200,7 @@ export class TrainPlayback {
   /**
    * Trains visible at `sec` (service-day seconds) of this file's service day. With a dispatch patch
    * applied (packages/transit-core/DESIGN.md#dispatcher), runs carry their observations: positions within 90 s of a sighting are
-   * observed, times moved by observations or disruptions interpolated.
+   * observed, times moved by observations interpolated.
    */
   vehiclesAt(
     sec: number,
@@ -223,8 +228,6 @@ export class TrainPlayback {
             serviceDayStart(serviceDate, this.pp.plan.timezone) + near.t * 1000;
       }
       if (run.consist) v.consist = run.consist;
-      const note = run.notes?.find((n) => sec >= n.t0 && sec <= n.t1);
-      if (note) v.note = v.note ? `${v.note} · ${note.text}` : note.text;
       out.push(v);
     }
     for (const [i, p] of (this.file.parked ?? []).entries()) {
@@ -256,7 +259,7 @@ export class TrainPlayback {
       id: `${serviceDate}:parked-${i}`,
       feed: this.pp.plan.feed,
       routeKey: p.line,
-      mode: "skytrain",
+      mode: this.modeOf(p.line),
       tripId: "",
       headsign: "Not in service · parked",
       lon: pt.lon,
@@ -387,8 +390,7 @@ export class TrainPlayback {
       headsign: t.trip.headsign,
       trip: { id: t.trip.id, routeKey: t.route.key },
     };
-    const stopName = (k: number) =>
-      this.pp.plan.stops[t.pattern.stops[k]!]!.name;
+    const stopAt = (k: number) => this.pp.plan.stops[t.pattern.stops[k]!]!;
     // Dispatched trips: seconds late (+) or early (−) against the timetable at this stop or the next.
     const late = (v: VehicleState, at: number) => {
       if (!e.times) return v;
@@ -406,7 +408,7 @@ export class TrainPlayback {
           ...stopPos(i),
           status: "dwell",
           speed: 0,
-          stopName: stopName(i),
+          stop: stopAt(i),
           ...onTrip,
         }),
         i,
@@ -422,7 +424,7 @@ export class TrainPlayback {
         ...this.along(path, d),
         status: w ? "held" : "moving",
         speed,
-        stopName: stopName(i + 1),
+        stop: stopAt(i + 1),
         ...onTrip,
       });
       if (w) v.note = `Held: ${w.why}`;
@@ -435,7 +437,7 @@ export class TrainPlayback {
           dep: dep[i]!,
           arr: arr[i + 1]!,
           waits,
-          stopName: stopName(i + 1),
+          stop: stopAt(i + 1),
           ...onTrip,
         }),
         i + 1,
@@ -448,7 +450,7 @@ export class TrainPlayback {
         ...this.along(path, distanceAt(leg, tt)),
         status: holding ? "dwell" : "moving",
         speed: speedAt(leg, tt),
-        stopName: stopName(holding ? i : i + 1),
+        stop: stopAt(holding ? i : i + 1),
         ...onTrip,
       }),
       holding ? i : i + 1,
@@ -467,14 +469,14 @@ export class TrainPlayback {
       arr: number;
       waits: HopWait[];
       /** The stop it's heading for, and the trip it's running. */
-      stopName: string;
+      stop: PlanStop;
       headsign: string;
       trip: { id: string; routeKey: string };
     },
   ): VehicleState {
     const { path, dep, arr, waits } = hop;
     const shown = {
-      stopName: hop.stopName,
+      stop: hop.stop,
       headsign: hop.headsign,
       trip: hop.trip,
     };
@@ -557,12 +559,12 @@ export class TrainPlayback {
   }
 
   private state(r: PreparedRun, base: Base, at: TrainAt): VehicleState {
-    const { pos, dir, status, speed, headsign, stopName } = at;
+    const { pos, dir, status, speed, headsign, stop } = at;
     const p = this.g.pointAt(pos, dir);
     const v: VehicleState = {
       ...base,
       routeKey: at.trip?.routeKey ?? r.run.line,
-      mode: "skytrain",
+      mode: this.modeOf(at.trip?.routeKey ?? r.run.line),
       tripId: at.trip?.id ?? "",
       headsign,
       lon: p.lon,
@@ -573,7 +575,10 @@ export class TrainPlayback {
       runId: r.run.id,
       track: { seg: pos.seg, offset: pos.offset },
     };
-    if (stopName) v.stopName = stopName;
+    if (stop) {
+      v.stopName = stop.name;
+      v.stopId = stop.id;
+    }
     if (this.opts.shapes) {
       const half = r.kin.length / 2;
       const back = this.g.walk(pos, -dir as Dir, half);

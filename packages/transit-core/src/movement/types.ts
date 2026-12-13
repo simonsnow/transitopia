@@ -103,8 +103,6 @@ export interface Run {
   sources?: string[];
   /** Trips reported cancelled: the train is hidden while running them. */
   cancelled?: string[];
-  /** Notices for this train while they apply (e.g. a disruption on its line), service-day seconds. */
-  notes?: { t0: number; t1: number; text: string }[];
 }
 
 export interface PatternPaths {
@@ -119,6 +117,8 @@ export interface MovementsFile {
   /** Sorted active service_ids this file is for. */
   services: string[];
   builtAt: string;
+  /** What build:movements made it from (its inputs hash): it's kept, builtAt included, while they're the same. */
+  inputs?: string | undefined;
   segIds: string[];
   paths: PackedPath[];
   patterns: Record<string, PatternPaths>;
@@ -144,7 +144,7 @@ export interface MovementsFile {
 export interface DispatchSummary {
   /** Service date the inputs applied to, if any (base plans have none). */
   date?: string;
-  /** Inputs used, for display ("3 observations, 1 disruption"). */
+  /** Inputs used, for display ("3 observations"). */
   inputs: string[];
   /** Per line: delay added at trip ends against the timetable (s). */
   delay: Record<
@@ -161,6 +161,8 @@ export interface DispatchSummary {
 export interface MovementsIndex {
   schema: 1;
   feedVersion: string;
+  /** The inputs hash its files were built from (MovementsFile.inputs). */
+  inputs?: string | undefined;
   /** Service-set key ("1+1101") → file path relative to public/. */
   files: Record<string, string>;
 }

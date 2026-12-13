@@ -2,6 +2,11 @@
 // the place, the routes serving it, and its departures after the shown time from the timetable
 // shifted by the real-time corrections the vehicles use (packages/transit-core/DESIGN.md#departures).
 
+import { stationOfStop } from "@transitopia/transit-core/plan/stations.ts";
+import {
+  busStopTicks,
+  type BusStopTick,
+} from "@transitopia/transit-core/plan/bus-stops.ts";
 import {
   addDays,
   serviceDayStart,
@@ -42,9 +47,16 @@ import {
   segmentFrequency,
   sharedStart,
 } from "@transitopia/transit-core/schedule/shared-segment.ts";
-import { displayServiceDate, hubsOf, placeOfStop } from "./plans.ts";
+import {
+  displayServiceDate,
+  hubsOf,
+  placeOfStop,
+  stopFeatures,
+} from "./plans.ts";
 import { sharedPlace, type Place } from "./url.ts";
 import { feedKey, vehicleId } from "./keys.ts";
+import type { ServiceAlert } from "./alerts.ts";
+import type { SelectedMarker } from "./layers/static.ts";
 
 /** A route + destination leaving a station or stop, with its next departures. */
 export interface PlaceGroup {
@@ -79,6 +91,8 @@ export interface RouteSnapshot {
   /** Its vehicles drawn now, and how many of them have real positions. */
   vehicles: number;
   live: number;
+  /** A train line's alerts changing how it runs at the shown time. */
+  alerts: ServiceAlert[];
   /** Registry ids of the data behind it, for its card's credits. */
   datasets: string[];
 }
@@ -113,10 +127,28 @@ export interface PlaceSnapshot extends Place {
   groups: PlaceGroup[];
   /** Registry ids of the data behind its departures, for its card's credits. */
   datasets: string[];
+  /**
+   * A station's train line alerts at the shown time (those naming its platforms: service changes,
+   * elevators, escalators, entrances, fares), service changes first. Empty for a bus stop or exchange.
+   */
+  alerts: ServiceAlert[];
   /** A bus stop's number on its sign (GTFS stop_code), where the plan has it. */
   code?: string | undefined;
+  /**
+   * A stop's numbers in every loaded feed that serves it (docs/DESIGN.md#shared-stops), its own
+   * feed's first, each with who runs that feed ("BC Transit"); one number the feeds share is listed
+   * once. Empty for a station or exchange.
+   */
+  codes: { code: string; agency: string | undefined }[];
+  /** A stop's ID in the registry (docs/DESIGN.md#feature-ids), from its feed's places file. */
+  feature?: string | undefined;
   /** A stop's platform or bay (`PlanStop.platform`), where the plan has one. */
   platform?: string | undefined;
+  /**
+   * The zone its clock times are shown in: the stop's own (`PlanStop.timezone`; a station's or
+   * exchange's first stop's), else its feed's (packages/transit-map/README.md#time-zones).
+   */
+  timezone: string;
   /**
    * A station's or exchange's bus bays, by number, its own feed's first: each has its own stop card
    * (in its feed: another feed's bays at the same place are on the card too).
@@ -215,16 +247,24 @@ export interface PlaceContext {
   datasetsOf: (routes: Iterable<[PlanRoute | undefined, boolean]>) => string[];
   /** A combined route's segment and whether a vehicle is on it, for its card. */
   segment: (p: Place) => SegmentContext | undefined;
+  /** The place's feed's alerts at t: a train line's that change how it runs, and those naming any of some stops. */
+  lineAlerts: (routeKey: string) => ServiceAlert[];
+  stopAlerts: (stopIds: ReadonlySet<string>) => ServiceAlert[];
   /**
    * Other loaded feeds' stops in this station or exchange (the registry puts them in it): their
-   * departures, routes and bays join its card (packages/transit-map/README.md#feeds).
+   * departures, routes and bays join its card (packages/transit-map/README.md#feeds). For a stop,
+   * the same stop in other feeds (docs/DESIGN.md#shared-stops) and its twins in its own
+   * (docs/DESIGN.md#twin-stops): their departures, routes and stop numbers join its card.
    */
   foreign?: ForeignBays[] | undefined;
   /** For a stop in no station or exchange of its own feed's: another feed's that the registry puts it in. */
   foreignParent?: PlaceSnapshot["partOf"];
 }
 
-/** Another feed's stops in a station or exchange, with what its departures are worked out from. */
+/**
+ * Another feed's stops in a station or exchange, or a stop's copies (another feed's, or its twins),
+ * with what their departures are worked out from.
+ */
 export interface ForeignBays {
   pp: PreparedPlan;
   /** Its stop ids. */
@@ -255,6 +295,30 @@ export function placeLocation(
   return at ? [at.lon, at.lat] : undefined;
 }
 
+const firstTicks = new WeakMap<ServicePlan, Map<string, BusStopTick>>();
+/**
+ * Where the map rings a place (setSelectedPlace): a bus stop with a tick at its first tick (the one
+ * its label is beside), else where it is (`placeLocation`).
+ */
+export function placeMarker(
+  pp: PreparedPlan,
+  p: Place,
+): SelectedMarker | undefined {
+  if (p.kind === "stop") {
+    let ticks = firstTicks.get(pp.plan);
+    if (!ticks) {
+      ticks = new Map();
+      for (const t of busStopTicks(pp.plan))
+        if (!ticks.has(t.stop)) ticks.set(t.stop, t);
+      firstTicks.set(pp.plan, ticks);
+    }
+    const tick = ticks.get(p.id);
+    if (tick) return { at: [tick.lon, tick.lat], tickBearing: tick.bearing };
+  }
+  const at = placeLocation(pp, p);
+  return at && { at };
+}
+
 /** A place's card at ctx.t, or undefined if the shown feed doesn't have it. */
 export function placeSnapshot(
   p: Place,
@@ -281,6 +345,7 @@ export function placeSnapshot(
       speed: routeSpeed(pp, p.id, date, sec, 3600),
       vehicles: mine.length,
       live: mine.filter((v) => v.provenance !== "estimated").length,
+      alerts: ctx.lineAlerts(p.id),
       datasets: ctx.datasetsOf([
         [route, mine.some((v) => v.provenance !== "estimated")],
       ]),
@@ -327,16 +392,42 @@ export function placeSnapshot(
         ]),
       ]
     : routesAt(plan, new Set([p.id]));
+  // Once each: a stop's twins can share a route.
   const routes = [
-    ...routeKeys.flatMap((k) => pp.routes.get(k) ?? []),
-    ...foreign.flatMap(({ f }) =>
-      routesAt(f.pp.plan, new Set(f.stops)).flatMap(
-        (k) => f.pp.routes.get(k) ?? [],
+    ...new Set([
+      ...routeKeys.flatMap((k) => pp.routes.get(k) ?? []),
+      ...foreign.flatMap(({ f }) =>
+        routesAt(f.pp.plan, new Set(f.stops)).flatMap(
+          (k) => f.pp.routes.get(k) ?? [],
+        ),
       ),
-    ),
+    ]),
   ];
   const bayStop = (fpp: PreparedPlan, id: string) =>
     fpp.stopById.get(id) ?? { name: id };
+  // A bay is listed once, however many feeds serve it: by its feature, where the registry has one.
+  const listed = new Set<string>();
+  const once = (fpp: PreparedPlan, id: string) => {
+    const k = stopFeatures(fpp.plan)?.idOf.get(id) ?? `${fpp.plan.feed}:${id}`;
+    if (listed.has(k)) return false;
+    listed.add(k);
+    return true;
+  };
+  const codes: PlaceSnapshot["codes"] = [];
+  if (p.kind === "stop")
+    for (const [fpp, ids] of [
+      [pp, [p.id]] as const,
+      ...foreign.map(({ f }) => [f.pp, f.stops] as const),
+    ])
+      for (const id of ids) {
+        const code = fpp.stopById.get(id)?.code;
+        const agency = fpp.plan.agency;
+        if (
+          code !== undefined
+          && !codes.some((c) => c.code === code && c.agency === agency)
+        )
+          codes.push({ code, agency });
+      }
   const all = [own, ...foreign.map((x) => x.rows)];
   // Each feed's shared stretches, their `within` pointing into the list as a whole.
   let offset = 0;
@@ -354,15 +445,24 @@ export function placeSnapshot(
     name: where.name,
     code: "code" in where ? where.code : undefined,
     platform: "platform" in where ? where.platform : undefined,
+    timezone:
+      pp.stopById.get([...stopIds][0] ?? p.id)?.timezone ?? plan.timezone,
+    codes,
+    feature:
+      p.kind === "stop" ? stopFeatures(pp.plan)?.idOf.get(p.id) : undefined,
     bays: [
-      ...(hub?.bays ?? []).map((id) => ({
-        id,
-        feed: plan.feed,
-        label: bayLabel(bayStop(pp, id)),
-      })),
-      ...foreign.flatMap(({ f }) =>
+      ...(hub?.bays ?? [])
+        .filter((id) => once(pp, id))
+        .map((id) => ({
+          id,
+          feed: plan.feed,
+          label: bayLabel(bayStop(pp, id)),
+        })),
+      // Another feed's copies of a stop are the stop itself, not bays.
+      ...(p.kind === "stop" ? [] : foreign).flatMap(({ f }) =>
         [...f.stops]
           .sort((a, b) => byBay(f.pp.stopById.get(a)!, f.pp.stopById.get(b)!))
+          .filter((id) => once(f.pp, id))
           .map((id) => ({
             id,
             feed: f.pp.plan.feed,
@@ -391,6 +491,8 @@ export function placeSnapshot(
     lon: where.lon,
     lat: where.lat,
     routes,
+    // Its platforms: alerts name those, never the station.
+    alerts: p.kind === "station" ? ctx.stopAlerts(stopsOf(plan, p.id)) : [],
     datasets: ctx.datasetsOf([
       ...routes.map((r): [PlanRoute | undefined, boolean] => [r, false]),
       ...all.flatMap((r) => r.datasets),
@@ -460,9 +562,9 @@ function departureRows(
     const stops = plan.patterns[d.pattern]!.stops;
     const stop = plan.stops[stops[stops.length - 1]!]!;
     const hub = hubs.find((h) => h.bays.includes(stop.id));
+    const station = stationOfStop(plan)(stop.id);
     const place: Place =
-      stop.parent && plan.stations.some((s) => s.id === stop.parent) ?
-        { kind: "station", feed: plan.feed, id: stop.parent }
+      station !== undefined ? { kind: "station", feed: plan.feed, id: station }
       : hub ? parentPlace(plan.feed, hub)
       : { kind: "stop", feed: plan.feed, id: stop.id };
     return isHere(place) ? undefined : (
@@ -572,6 +674,24 @@ function sharedSnapshot(p: Place, ctx: PlaceContext): SharedSnapshot {
       ]),
     ),
   };
+}
+
+/**
+ * The card for a stop a vehicle calls at: its station for a platform; with `grouped`, also its
+ * station or exchange for a bus bay (as a rider names where a trip starts, plan/display.ts →
+ * placeName); else the stop's own.
+ */
+export function stopCard(
+  pp: PreparedPlan,
+  stopId: string,
+  grouped: boolean,
+): Place {
+  const { plan } = pp;
+  const feed = plan.feed;
+  const station = stationOfStop(plan)(stopId);
+  if (station !== undefined) return { kind: "station", feed, id: station };
+  const hub = grouped && hubsOf(plan).find((h) => h.bays.includes(stopId));
+  return hub ? parentPlace(feed, hub) : { kind: "stop", feed, id: stopId };
 }
 
 /** The card for a station's bus bays or an exchange. */

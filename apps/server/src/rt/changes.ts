@@ -1,4 +1,4 @@
-// Collects GTFS-RT service changes for our bus routes per service date (packages/transit-core/src/rt/changes.ts) and
+// Collects GTFS-RT service changes for our bus routes (and alerts for our train lines) per service date (packages/transit-core/src/rt/changes.ts) and
 // keeps them in var/rt-history/<feed>/changes/YYYYMMDD.json, since TransLink's feeds drop a trip's
 // cancellation once it has run and an alert once it's over. Each state of a day is a version (a
 // content hash): the live endpoint points to the current one, served at an immutable URL.
@@ -36,10 +36,13 @@ export class ServiceChanges {
   private versions = new Map<ServiceDate, Map<string, string>>();
 
   readonly dir: string;
+  /** The feed's time zone: alerts are recorded under its local date. */
+  readonly timezone: string;
   private record: boolean;
 
-  constructor(dir: string, record: boolean) {
+  constructor(dir: string, timezone: string, record: boolean) {
     this.dir = dir;
+    this.timezone = timezone;
     this.record = record;
   }
 
@@ -144,13 +147,13 @@ export class ServiceChanges {
     for (const date of touched) this.save(date);
   }
 
-  /** Alerts for our bus routes in one alerts poll, recorded under today's (local) date. */
+  /** Alerts for our bus routes and train lines in one alerts poll, recorded under today's (local) date. */
   async updateAlerts(
     alerts: Omit<RtRouteAlert, "seen">[],
     now = Date.now(),
   ): Promise<void> {
     if (!alerts.length) return;
-    const date = localDate(now);
+    const date = localDate(now, this.timezone);
     const d = await this.get(date);
     for (const a of alerts) {
       const i = d.alerts.findIndex((x) => x.id === a.id);

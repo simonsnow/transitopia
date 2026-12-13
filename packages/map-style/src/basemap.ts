@@ -1,4 +1,4 @@
-// The site's basemap: Protomaps layers over a PMTiles extract (docs/DESIGN.md#regions), with
+// The site's basemap: Protomaps layers over a PMTiles extract (docs/DESIGN.md#feeds-operators-and-rail-networks), with
 // self-hosted glyphs and sprites (pipelines/tiles.ts). Nothing here calls third-party servers.
 
 import type {
@@ -109,6 +109,22 @@ export function basemapStyle(o: BasemapOptions): StyleSpecification {
       (l) => !HIDDEN_LAYERS.has(l.id),
     ),
   };
+}
+
+/**
+ * Whether a basemap layer draws streets (every road, path and railway line) or text and icons
+ * (place, street, water and POI labels): what a host can hide to leave only land, water, parks
+ * and buildings under its own layers.
+ */
+export function isStreetOrLabelLayer(layer: {
+  type: string;
+  source?: unknown;
+  "source-layer"?: unknown;
+}): boolean {
+  return (
+    layer.source === BASEMAP_SOURCE
+    && (layer.type === "symbol" || layer["source-layer"] === "roads")
+  );
 }
 
 /** Theme for a preference, following the system setting for "auto". */

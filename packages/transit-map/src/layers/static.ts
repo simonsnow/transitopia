@@ -14,6 +14,7 @@ import type {
 import type {
   ExpressionSpecification,
   GeoJSONSourceSpecification,
+  PropertyValueSpecification,
 } from "@maplibre/maplibre-gl-style-spec";
 import type {
   PlanRoute,
@@ -41,6 +42,19 @@ import { addFeedLayer } from "./order.ts";
 // `ids.layer`; the names below are within a feed.
 
 const TICK_IMAGE = "bus-stop-tick";
+/** The tick image's bar length (image px) and pixel ratio: the bar is TICK_BAR_PX / TICK_PIXEL_RATIO px long at icon-size 1. */
+const TICK_BAR_PX = 20;
+const TICK_PIXEL_RATIO = 2;
+/**
+ * The ticks' icon-size by zoom: bar ≈ line width thick, ≈ 2.5× line width long (the bus line is
+ * 2 px at z13, 4 px at z16).
+ */
+const TICK_SIZES: [zoom: number, size: number][] = [
+  [12, 0.45],
+  [14, 0.8],
+  [16, 1.2],
+  [18, 1.5],
+];
 /** Text anchor for a label placed in each compass direction (N, NE, E, …) from its point. */
 const ANCHORS = [
   "bottom",
@@ -140,7 +154,8 @@ export const onFocus = (
 /**
  * Map global state while a combined route is focused: its stops (",translink:50123,translink:50124,",
  * src/keys.ts). The focused route is then SEGMENT_FOCUS, which no route has, so every route line is
- * dimmed; its corridors are kept by feature state (BusFrequencyLayer).
+ * dimmed; its corridors are kept by feature state (BusFrequencyLayer). While a route is focused, the
+ * stops drawn for its stops by another feed or a twin (docs/DESIGN.md#shared-stops), if any.
  */
 const FOCUS_STOPS = "focusStops";
 export const SEGMENT_FOCUS = "*segment";
@@ -290,11 +305,15 @@ const corridorCasingOpacity: ExpressionSpecification = [
 
 /**
  * Focus the map on one route (its card is open), or a combined route (its stops), dimming the rest,
- * or on none. Routes and stops are named with their feed (src/keys.ts).
+ * or on none. Routes and stops are named with their feed (src/keys.ts). A route's `stops` are the
+ * ticks other feeds draw for its stops (docs/DESIGN.md#shared-stops), lit with its own.
  */
 export function setFocus(
   map: MlMap,
-  focus: { route: string } | { stops: readonly string[] } | undefined,
+  focus:
+    | { route: string; stops: readonly string[] }
+    | { stops: readonly string[] }
+    | undefined,
 ): void {
   map.setGlobalStateProperty(
     FOCUS_ROUTE,
@@ -304,7 +323,7 @@ export function setFocus(
   );
   map.setGlobalStateProperty(
     FOCUS_STOPS,
-    focus && "stops" in focus ? `,${focus.stops.join(",")},` : null,
+    focus?.stops.length ? `,${focus.stops.join(",")},` : null,
   );
 }
 
@@ -459,7 +478,7 @@ export function tickStops(plan: ServicePlan): number[] {
 function tickImage(): { width: number; height: number; data: Uint8Array } {
   const pad = 4;
   const barW = 6;
-  const barH = 20;
+  const barH = TICK_BAR_PX;
   const width = barW + 2 * pad;
   const height = 2 * (barH + pad);
   const data = new Uint8Array(width * height * 4);
@@ -533,6 +552,7 @@ export function addStaticLayers(
   tiles: string,
   theme: Theme,
   hiddenRoutes: ReadonlySet<string>,
+  shared: SharedStops,
 ): boolean {
   const L = ids.layer;
   const stations: GeoJSONSourceSpecification = {
@@ -553,7 +573,7 @@ export function addStaticLayers(
     void (map.getSource(ids.busTicks) as GeoJSONSource).setData(
       busTicksGeoJson(plan),
     );
-    applyRouteFilter(map, ids, hiddenRoutes);
+    applyRouteFilter(map, ids, hiddenRoutes, shared);
     return false;
   }
   removeSources(map, staticSources(ids));
@@ -570,7 +590,10 @@ export function addStaticLayers(
     data: busTicksGeoJson(plan),
   });
   if (!map.hasImage(TICK_IMAGE))
-    map.addImage(TICK_IMAGE, tickImage(), { sdf: true, pixelRatio: 2 });
+    map.addImage(TICK_IMAGE, tickImage(), {
+      sdf: true,
+      pixelRatio: TICK_PIXEL_RATIO,
+    });
   // Only layers the plan has something for: Hullo's plan, a ferry alone, would add dozens of empty
   // corridor, bus and SkyTrain layers (packages/transit-map/README.md#rendering).
   const kinds = new Set(plan.routes.map((r) => r.kind));
@@ -578,7 +601,7 @@ export function addStaticLayers(
     corridors: drawsCorridors(plan),
     bus: kinds.has("bus"),
     shape: kinds.has("shape"),
-    skytrain: kinds.has("skytrain"),
+    track: kinds.has("track"),
     stops: busStops.features.length > 0,
     stations: plan.stations.length > 0,
   };
@@ -588,7 +611,7 @@ export function addStaticLayers(
       name.startsWith("corridors") ? has.corridors
       : name.startsWith("routes-bus") ? has.bus
       : name.startsWith("routes-shape") ? has.shape
-      : name.startsWith("routes-skytrain") ? has.skytrain
+      : name.startsWith("routes-track") ? has.track
       : name.startsWith("bus-stops") ? has.stops
       : name.startsWith("stations") ? has.stations
       : true;
@@ -616,6 +639,19 @@ export function addStaticLayers(
   const fadedBrandColor = brandColorOf((r) => fadeColor(r.color, theme));
   const routeColor = focusColor(ids, plan.routes, theme);
   const routeOnFocus = onFocus(ids);
+  // A combined route's stretch along trains' shapes: its pieces have the feature state `focus`
+  // (FeedSlot.syncRailFocus, transit-core plan/tiles.ts → shapePieces) and keep their own colour.
+  const pieceFocused: ExpressionSpecification = [
+    "boolean",
+    ["feature-state", "focus"],
+    false,
+  ];
+  const pieceColor: ExpressionSpecification = [
+    "case",
+    pieceFocused,
+    routeLineColor(ids),
+    routeColor,
+  ];
   const stopFocused = stopOnFocus(ids);
   /** Widths per tier at each zoom; with `only`, zero where it's false. */
   const tierWidth = (
@@ -886,19 +922,19 @@ export function addStaticLayers(
     filter: shapeActive(ids),
     layout: { "line-join": "round", "line-cap": "round" },
     paint: {
-      "line-color": routeColor,
+      "line-color": pieceColor,
       "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.5, 13, 3, 16, 5],
     },
   });
   add({
-    id: L("routes-skytrain-casing"),
+    id: L("routes-track-casing"),
     type: "line",
     ...routes,
-    filter: ["==", ["get", "kind"], "skytrain"],
+    filter: ["==", ["get", "kind"], "track"],
     layout: { "line-join": "round", "line-cap": "round" },
     paint: {
       "line-color": casing,
-      "line-opacity": casingOpacity(routeOnFocus),
+      "line-opacity": casingOpacity(["any", routeOnFocus, pieceFocused]),
       "line-width": [
         "interpolate",
         ["linear"],
@@ -915,13 +951,13 @@ export function addStaticLayers(
     },
   });
   add({
-    id: L("routes-skytrain"),
+    id: L("routes-track"),
     type: "line",
     ...routes,
-    filter: ["==", ["get", "kind"], "skytrain"],
+    filter: ["==", ["get", "kind"], "track"],
     layout: { "line-join": "round", "line-cap": "round" },
     paint: {
-      "line-color": routeColor,
+      "line-color": pieceColor,
       "line-width": [
         "interpolate",
         ["linear"],
@@ -937,6 +973,48 @@ export function addStaticLayers(
       ],
     },
   });
+  // A combined route's shape pieces again, on top: the other direction's pieces along the same
+  // street, faded, can come later in the tile and cover them. The same type, source, filter and
+  // layout as the layers beneath, so MapLibre builds one set of buffers for both; elsewhere they're
+  // zero wide (as SkyTrain's focused copies, tracks.ts).
+  const focusedWidth = (stops: [number, number][]): ExpressionSpecification =>
+    [
+      "interpolate",
+      ["linear"],
+      ["zoom"],
+      ...stops.flatMap(([z, w]) => [z, ["case", pieceFocused, w, 0]]),
+    ] as ExpressionSpecification;
+  add({
+    id: L("routes-shape-focus"),
+    type: "line",
+    ...routes,
+    filter: shapeActive(ids),
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: {
+      "line-color": pieceColor,
+      "line-width": focusedWidth([
+        [9, 1.5],
+        [13, 3],
+        [16, 5],
+      ]),
+    },
+  });
+  add({
+    id: L("routes-track-focus"),
+    type: "line",
+    ...routes,
+    filter: ["==", ["get", "kind"], "track"],
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: {
+      "line-color": pieceColor,
+      "line-width": focusedWidth([
+        [9, 2],
+        [13, 4.5],
+        [15, 5],
+        [18, 3.5],
+      ]),
+    },
+  });
   // Express bus stops: a tick in the route colour toward the stop's side of the street (opposite
   // stops make a "+"), labelled only close in.
   const ticks: SymbolLayerSpecification = {
@@ -950,20 +1028,12 @@ export function addStaticLayers(
       "icon-rotation-alignment": "map",
       "icon-allow-overlap": true,
       "icon-ignore-placement": true,
-      // Bar ≈ line width thick, ≈ 2.5× line width long (the bus line is 2 px at z13, 4 px at z16).
       "icon-size": [
         "interpolate",
         ["linear"],
         ["zoom"],
-        12,
-        0.45,
-        14,
-        0.8,
-        16,
-        1.2,
-        18,
-        1.5,
-      ],
+        ...TICK_SIZES.flat(),
+      ] as ExpressionSpecification,
     },
     paint: {
       // With corridors: the colour of the route with its own colour stopping there where it's drawn
@@ -1132,7 +1202,7 @@ export function addStaticLayers(
       "text-halo-width": 1.5,
     },
   });
-  applyRouteFilter(map, ids, hiddenRoutes);
+  applyRouteFilter(map, ids, hiddenRoutes, shared);
   return true;
 }
 
@@ -1158,11 +1228,26 @@ export function removeSources(map: MlMap, sources: readonly string[]): void {
   for (const s of sources) if (map.getSource(s)) map.removeSource(s);
 }
 
+/**
+ * A feed's stops that other loaded feeds share (docs/DESIGN.md#shared-stops; the engine's
+ * `syncSharedStops`), by stop_id: `hidden`, those another feed (or a twin) draws, and `kept`, those
+ * it draws that show whatever its own hidden routes, for another copy's routes there are shown.
+ */
+export interface SharedStops {
+  hidden: ReadonlySet<string>;
+  kept: ReadonlySet<string>;
+}
+export const NO_SHARED_STOPS: SharedStops = {
+  hidden: new Set(),
+  kept: new Set(),
+};
+
 /** Hide a feed's routes (`hidden`: their keys). */
 export function applyRouteFilter(
   map: MlMap,
   ids: FeedIds,
   hidden: ReadonlySet<string>,
+  shared: SharedStops = NO_SHARED_STOPS,
 ): void {
   const L = ids.layer;
   const visible: ExpressionSpecification = [
@@ -1174,8 +1259,8 @@ export function applyRouteFilter(
     ["routes-bus-limited", BUS_LIMITED],
     ["routes-shape", shapeActive(ids)],
     ["routes-shape-inactive", shapeInactive(ids)],
-    ["routes-skytrain-casing", ["==", ["get", "kind"], "skytrain"]],
-    ["routes-skytrain", ["==", ["get", "kind"], "skytrain"]],
+    ["routes-track-casing", ["==", ["get", "kind"], "track"]],
+    ["routes-track", ["==", ["get", "kind"], "track"]],
   ] as [string, ExpressionSpecification][]) {
     if (map.getLayer(L(id))) map.setFilter(L(id), ["all", base, visible]);
   }
@@ -1199,14 +1284,28 @@ export function applyRouteFilter(
     hiddenAtStop,
     ["get", "n"],
   ];
-  for (const name of [
-    VEHICLES_BEFORE_LAYER,
-    "exchanges",
-    "exchanges-label",
-    "bus-stops",
-    "bus-stops-focus",
-  ])
+  for (const name of ["exchanges", "exchanges-label"])
     if (map.getLayer(L(name))) map.setFilter(L(name), stopVisible);
+  // A bus stop also shows while another feed's routes at it are (`shared.kept`), and not where
+  // another loaded feed draws it (`shared.hidden`).
+  const busStopVisible: ExpressionSpecification =
+    shared.kept.size ?
+      [
+        "any",
+        stopVisible,
+        ["in", ["get", "stop"], ["literal", [...shared.kept]]],
+      ]
+    : stopVisible;
+  const ownStop: ExpressionSpecification = [
+    "!",
+    ["in", ["get", "stop"], ["literal", [...shared.hidden]]],
+  ];
+  for (const name of [VEHICLES_BEFORE_LAYER, "bus-stops", "bus-stops-focus"])
+    if (map.getLayer(L(name)))
+      map.setFilter(
+        L(name),
+        shared.hidden.size ? ["all", busStopVisible, ownStop] : busStopVisible,
+      );
 }
 
 /** A feed's station, exchange and bus stop markers and their labels (the layers panel's "Stations & stops"). */
@@ -1225,15 +1324,45 @@ export function applyStopsVisibility(
 }
 
 /**
+ * Where the ring around a selected place goes: its point, or for a bus stop with a tick, the tick's
+ * base on the route line and its bearing, the ring then centred on the tick's tip.
+ */
+export interface SelectedMarker {
+  at: [number, number];
+  tickBearing?: number | undefined;
+}
+
+/**
+ * How far (px, [x, y]) a ring at a tick's base moves to centre on its tip, by zoom: the ticks are
+ * drawn at a size in pixels, so a ring at the stop's own position (often metres from the route line)
+ * would drift off its tick zoomed in, and one at the base would sit on the opposite stop's too. The
+ * shift is in the map's frame (circle-translate-anchor "map"), as the ticks are rotated with it.
+ */
+function tickTipTranslate(bearing: number): ExpressionSpecification {
+  const rad = (bearing * Math.PI) / 180;
+  const [x, y] = [Math.sin(rad), -Math.cos(rad)];
+  return [
+    "interpolate",
+    ["linear"],
+    ["zoom"],
+    ...TICK_SIZES.flatMap(([zoom, size]) => {
+      const len = (TICK_BAR_PX / TICK_PIXEL_RATIO) * size;
+      return [zoom, ["literal", [x * len, y * len]]];
+    }),
+  ] as ExpressionSpecification;
+}
+
+/**
  * A ring around the selected station, exchange or stop (its card is open), or none, beneath the
  * layer `before` (every feed's stations). Re-call after a style change or a feed's layers were
  * redrawn: it adds its source and layer when they're missing, and moves the layer back beneath.
  */
 export function setSelectedPlace(
   map: MlMap,
-  at: [number, number] | undefined,
+  marker: SelectedMarker | undefined,
   before: string | undefined,
 ): void {
+  const at = marker?.at;
   const data: FeatureCollection = {
     type: "FeatureCollection",
     features:
@@ -1251,9 +1380,14 @@ export function setSelectedPlace(
     GeoJSONSource | undefined;
   if (source) void source.setData(data);
   else map.addSource(SELECTED_PLACE_SOURCE, { type: "geojson", data });
-  if (map.getLayer(SELECTED_PLACE_LAYER))
+  const translate: PropertyValueSpecification<[number, number]> =
+    marker?.tickBearing === undefined ?
+      [0, 0]
+    : tickTipTranslate(marker.tickBearing);
+  if (map.getLayer(SELECTED_PLACE_LAYER)) {
     map.moveLayer(SELECTED_PLACE_LAYER, before);
-  else
+    map.setPaintProperty(SELECTED_PLACE_LAYER, "circle-translate", translate);
+  } else
     map.addLayer(
       {
         id: SELECTED_PLACE_LAYER,
@@ -1265,6 +1399,11 @@ export function setSelectedPlace(
           "circle-opacity": 0.28,
           "circle-stroke-color": "#0d98a6",
           "circle-stroke-width": 2,
+          "circle-translate": translate,
+          "circle-translate-anchor": "map",
+          // The ring moves to a newly selected place at once: MapLibre would otherwise ease its
+          // shift (300 ms by default), sliding it from the tick's base to its tip.
+          "circle-translate-transition": { duration: 0, delay: 0 },
         },
       },
       before,

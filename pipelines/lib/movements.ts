@@ -1,4 +1,4 @@
-// Build movement files for every service-day type of a plan (shared by build-movements and scenario).
+// Build movement files for every service-day type of a plan (build-movements), and their dispatch summary (validate-plan).
 
 import { join } from "node:path";
 import { log, writeJson } from "@transitopia/data/paths.ts";
@@ -39,6 +39,8 @@ export interface BuildAllInput {
   outDir: string;
   /** Path of outDir relative to public/, for the index. */
   relDir: string;
+  /** Recorded in the files and the index (build-movements: what they were built from). */
+  inputs?: string | undefined;
   verbose?: boolean;
 }
 
@@ -59,7 +61,7 @@ export async function buildAllMovements(
   const { plan, graph, platforms, patternPositions, kin, ops } = input;
   const pp = preparePlan(plan, kin);
   const railKeys = new Set(
-    plan.routes.filter((r) => r.kind === "skytrain").map((r) => r.key),
+    plan.routes.filter((r) => r.kind === "track").map((r) => r.key),
   );
   const railServices = new Set(
     plan.trips
@@ -83,6 +85,7 @@ export async function buildAllMovements(
   const index: MovementsIndex = {
     schema: 1,
     feedVersion: plan.feedVersion,
+    ...(input.inputs ? { inputs: input.inputs } : {}),
     files: {},
   };
   const files = new Map<string, MovementsFile>();
@@ -107,8 +110,9 @@ export async function buildAllMovements(
           debug: dispatchDebugFromEnv(),
         })
       : built;
+    if (input.inputs) file.inputs = input.inputs;
     await writeJson(join(input.outDir, `${key}.json`), file);
-    // The inferred runs, for re-dispatching single dates with observations or disruptions.
+    // The inferred runs, for re-dispatching single dates with observations.
     if (input.dispatch)
       await writeJson(join(input.outDir, "inferred", `${key}.json`), built);
     index.files[key] = `${input.relDir}/${key}.json`;

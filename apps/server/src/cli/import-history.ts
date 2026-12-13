@@ -11,10 +11,10 @@
 // and:
 //   var/ais-history/<feed>/<date>/<HH>.ndjson[.gz] → rt_polls + ais_fixes, for each feed with vessels
 //   var/dispatch-history/<network>/<date>/<v>.json    → dispatch_versions
-//   config/feeds/<feed>/observations, config/networks/<network>/disruptions → corrections (as on every start)
+//   config/feeds/<feed>/observations → corrections (as on every start)
 //
 // The files themselves stay where they are: the server keeps serving /rt/history, service changes and
-// dispatch versions from them. Alerts (alerts.ndjson, and the bus alerts inside changes/) aren't
+// dispatch versions from them. Alerts (the ones inside changes/) aren't
 // imported into the alerts table: they're in another shape (our route keys, not GTFS ids).
 
 import { readdir, readFile } from "node:fs/promises";
@@ -22,7 +22,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
-  railNetwork,
+  railNetworks,
   VAR_DIR,
   PUBLIC_DIR,
   readFeeds,
@@ -55,7 +55,7 @@ const log = (m: string) => console.log(`[import] ${m}`);
 const { db, pool } = createDb(databaseUrl());
 await migrate(pool, log);
 await syncSources(db);
-const rail = await railNetwork();
+const rail = await railNetworks();
 const store = new Store(db);
 
 /** Our route key → GTFS route_id, from a feed's built plans (the newest version wins). */
@@ -281,28 +281,27 @@ for (const feed of (await readFeeds()).filter((f) => f.ais)) {
   log(`${feed.id} AIS: ${batches} batches`);
 }
 
-// Dispatch versions.
-const dispatchDir = join(varDir, "dispatch-history", rail.network);
+// Dispatch versions, each rail network's.
 let versions = 0;
-if (existsSync(dispatchDir))
+for (const net of rail) {
+  const dispatchDir = join(varDir, "dispatch-history", net.network);
+  if (!existsSync(dispatchDir)) continue;
   for (const date of (await readdir(dispatchDir)).filter(isServiceDate))
     for (const f of (await readdir(join(dispatchDir, date))).filter((f) =>
       f.endsWith(".json"),
     )) {
       const patch = await readJson<DispatchPatch>(join(dispatchDir, date, f));
       await store.recordDispatchVersion({
-        network: rail.network,
+        network: net.network,
         date,
         version: f.replace(/\.json$/, ""),
-        kind: "live",
         inputs: patch.summary.inputs,
       });
       versions++;
     }
+}
 log(`dispatch versions: ${versions}`);
 
 const n = await new CorrectionsRepo(db, rail).importFiles();
-log(
-  `corrections: ${n.observationSets} observation sets and ${n.disruptions} disruptions`,
-);
+log(`corrections: ${n.observationSets} observation sets`);
 await db.destroy();

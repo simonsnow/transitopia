@@ -8,6 +8,14 @@
   "clientPollSlackS": 3,
   "$detourNearM": "A bus off its route while a TransLink detour alert covers it counts as on detour only within this distance of a stop the alert lists (guess; long-running detours would otherwise switch off shifted-GPS handling route-wide). See config/feeds/translink/OPEN-QUESTIONS.md #28.",
   "detourNearM": 3000,
+  "$frozenGps": "TransLink sometimes repeats a bus's position exactly while its reported stop moves on (packages/transit-core/src/rt/stale.ts): such a run is suspect once the stop is further than stopFarM away (guess), and frozen once the bus reappears further than movedM away (measured on 2026-10-20, 11-06 and 11-07: within 150 m it really stood there, else beyond 300 m). The server (FreezeWatch) takes a bus back at the same position after more than maxGapS without fixes (e.g. overnight) as partway through a freeze that began at an unknown time (guess: three times the slowest positions poll, 600 s). See config/feeds/translink/OPEN-QUESTIONS.md #32.",
+  "frozenGps": {
+    "stopFarM": 1000,
+    "movedM": 300,
+    "maxGapS": 1800
+  },
+  "$maxJumpLineM": "Where a bus can't be moved along its route (a fix back along its trip, or on another trip), it moves in a straight line from or to its place on the route only up to this far; further, it stays put and jumps at the next fix. Between two fixes off any route the straight line stays (packages/transit-core/src/rt/timeline.ts; guess). See config/feeds/translink/OPEN-QUESTIONS.md #32.",
+  "maxJumpLineM": 300,
   "$prediction": "Live bus prediction and learned travel-time profiles (packages/transit-core/src/rt/profile.ts, packages/transit-core/DESIGN.md#buses). Values are guesses tuned against recorded data with pipelines/eval-rt.ts unless noted; see config/feeds/translink/OPEN-QUESTIONS.md #25.",
   "prediction": {
     "binM": 50,
@@ -22,7 +30,13 @@
     "stopExcessM": 75,
     "baselineWindowM": 600,
     "minBinMetres": 150,
+    "$minStopPasses": "A stop's learned dwell is the mean stand of its visits that were seen arriving and leaving (fixes at most maxPairS apart); it's used from this many visits (guess). The mean predicts better than trimming the longest visits (5/10/20 % trimmed: p90 error ~300 s ahead via timing points +3/+6/+14 m; 2026-11-05, trained on 2026-10-08 to 11-04), so a median isn't used either.",
     "minStopPasses": 3,
+    "$holdEarlyS": "Where buses hold to the timetable (timing points, and layovers at a second-to-last stop before the next trip in the block; packages/transit-core/src/rt/profile.ts → ProfileBuilder, holdDeparture): a route's buses hold at a stop when at least holdShare of its visits that arrived holdEarlyS or more before their departure time there left no earlier than holdTolS before it, over at least minHoldVisits such visits. Tested against prediction error on a held-out weekday (2026-11-05, trained on 2026-10-08 to 11-04): holdEarlyS 60 is worse (p90 ~300 s ahead 626 → 668 m), holdShare 0.75 and holdTolS 60 make no difference; the rest are guesses. See config/feeds/translink/OPEN-QUESTIONS.md #25.",
+    "holdEarlyS": 120,
+    "holdTolS": 90,
+    "holdShare": 0.6,
+    "minHoldVisits": 10,
     "defaultSpeedMps": 8,
     "defaultDwellS": 15,
     "minDwellS": 4,

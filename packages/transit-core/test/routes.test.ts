@@ -34,6 +34,37 @@ const ROWS = [
 const cfg = (json: unknown) => parseConfig("routes", json);
 
 describe("selectRoutes", () => {
+  it("excludes a family of routes by a name pattern", () => {
+    const rows = [
+      row("697-1", "697", "Churchill/Sherwood"),
+      row("699-1", "699", "West Springs/Various Schools"),
+      row("801-1", "801", "Brebeuf/Notre Dame"),
+      row("8-1", "8", "Mount Royal"),
+      row("93-1", "93", "Coach Hill/Westbrook"),
+      row("1000-1", "1000", "Shuttle"),
+    ];
+    const { routes } = selectRoutes(
+      rows,
+      cfg({
+        routes: [],
+        exclude: [
+          { match: { route_short_name_pattern: "69[7-9]|[78]\\d\\d" } },
+        ],
+      }),
+      "calgary-transit",
+      undefined,
+    );
+    expect(routes.map((r) => r.key).sort()).toEqual(["1000", "8", "93"]);
+  });
+
+  it("allows name patterns in exclude only", () => {
+    expect(() =>
+      cfg({
+        routes: [{ key: "x", match: { route_short_name_pattern: "8.." } }],
+      }),
+    ).toThrow(/exclude only/);
+  });
+
   it("draws every route by default, modelled from its route_type", () => {
     const { routes, skipped } = selectRoutes(
       ROWS,
@@ -66,7 +97,7 @@ describe("selectRoutes", () => {
           {
             key: "expo",
             match: { route_long_name: "Expo Line" },
-            kind: "skytrain",
+            kind: "track",
             mode: "skytrain",
           },
           {
@@ -96,7 +127,7 @@ describe("selectRoutes", () => {
       "99",
       "25",
     ]);
-    expect(routes[0]).toMatchObject({ kind: "skytrain", mode: "skytrain" });
+    expect(routes[0]).toMatchObject({ kind: "track", mode: "skytrain" });
     expect(routes.find((r) => r.key === "99")).toMatchObject({
       label: "99 B-Line",
       brand: true,
@@ -315,6 +346,9 @@ describe("defaults", () => {
     expect(defaultModel("715")).toBeUndefined();
     expect(defaultModel("2")?.mode).toBe("rail");
     expect(defaultModel("1200")?.mode).toBe("ferry");
+    expect(defaultModel("0")).toEqual({ kind: "shape", mode: "light-rail" });
+    expect(defaultModel("900")?.mode).toBe("light-rail");
+    expect(defaultModel("907")).toBeUndefined();
     expect(defaultModel(undefined)).toBeUndefined();
   });
 });

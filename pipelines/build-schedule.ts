@@ -1,5 +1,7 @@
 // Build the compact service plan for each archived version of each feed, and each feed's manifest.
 // Input:  var/raw/gtfs/<feed>/<version dir>/google_transit.zip, config/feeds/<feed>/{feed,routes}.json,
+//         config/features/osm-stops.json and the feed's OSM bus stops when fetched (bus-stops.json beside
+//         its roads): a bay's letter where the GTFS has none (docs/DESIGN.md#osm-bus-stops),
 //         its operator's config/operators/<id>/operator.json (the name plans record),
 //         and where the feed has ferry berths and lanes: config/feeds/<feed>/ferries/<route>.json,
 //         and the feed's OSM roads when fetched (var/raw/osm-roads/<feed>/latest.json, fetch-osm-roads):
@@ -7,7 +9,8 @@
 // Output: var/public/data/feeds/<feed>/<version dir>/plan.json and its parts beside it (shapes,
 //         corridors, trips by service: packages/transit-core/DESIGN.md#published-plans),
 //         var/public/data/feeds/<feed>/manifest.json
-// See packages/transit-core/DESIGN.md#timetables.
+// See packages/transit-core/DESIGN.md#timetables. Versions a newer one covers on every date
+// (shadowedVersions: feedForDate never picks them) aren't built, and their output is removed.
 //
 //   tsx pipelines/build-schedule.ts                     # build versions not yet built, or built from other inputs
 //   tsx pipelines/build-schedule.ts --force             # rebuild all
@@ -17,11 +20,12 @@
 // above), so editing routes.json or changing what this writes rebuilds existing plans too.
 
 import { createHash } from "node:crypto";
-import { open, readdir, readFile } from "node:fs/promises";
+import { open, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { readCsv, readCsvAll, type Row } from "@transitopia/data/gtfs-zip.ts";
 import {
   OPERATORS_DIR,
+  PUBLIC_DIR,
   exists,
   feedPaths,
   log,
@@ -30,8 +34,15 @@ import {
   readFerries,
   readFeeds,
   readOperator,
+  readOsmBusStops,
+  readOsmStopsConfig,
   writeJson,
 } from "@transitopia/data/paths.ts";
+import {
+  matchOsmStops,
+  type OsmBusStop,
+  type OsmStopSettings,
+} from "@transitopia/transit-core/features/osm-stops.ts";
 import { readPlan, readPlanCore, writePlan } from "@transitopia/data/plans.ts";
 import { shortId } from "@transitopia/transit-core/plan/display.ts";
 import {
@@ -49,12 +60,9 @@ import {
   type StopSpurLimits,
 } from "@transitopia/transit-core/geo.ts";
 import {
-  addDays,
-  firstOffsetDifference,
   parseGtfsTime,
   serviceDate,
-  serviceDayStart,
-  TIMEZONE,
+  type ServiceDate,
 } from "@transitopia/transit-core/time.ts";
 import {
   matchShape,
@@ -77,6 +85,7 @@ import type {
 import {
   feedDataPath,
   type FeedManifest,
+  type FeedManifestEntry,
   planCoverage,
   unionBounds,
   type PlanCorridor,
@@ -87,6 +96,7 @@ import {
   type PlanTrip,
   type RouteKind,
   type ServicePlan,
+  shadowedVersions,
 } from "@transitopia/transit-core/plan/types.ts";
 import {
   gtfsRouteIds,
@@ -94,14 +104,18 @@ import {
   STOP_NO_DROPOFF,
   STOP_NO_PICKUP,
 } from "@transitopia/transit-core/plan/types.ts";
-import { busHubs } from "@transitopia/transit-core/plan/exchanges.ts";
+import {
+  bayNumber,
+  busHubs,
+  isBay,
+} from "@transitopia/transit-core/plan/exchanges.ts";
 import {
   groupStations,
   stationName,
 } from "@transitopia/transit-core/plan/stations.ts";
 
 /** Shape simplification tolerance (m) by route kind: track-level lines keep more detail. */
-const SIMPLIFY_M: Record<RouteKind, number> = { skytrain: 1, shape: 3, bus: 4 };
+const SIMPLIFY_M: Record<RouteKind, number> = { track: 1, shape: 3, bus: 4 };
 /** Bus shape vertices on a stop that are bumps or spurs to the curb (removeStopSpurs), in metres. */
 const STOP_SPURS: StopSpurLimits = { curbM: 10, spurM: 20 };
 /** Warn when a stop projects further than this from its trip's shape. */
@@ -124,11 +138,13 @@ const STOP_OFFSET_WARN_M = 150;
  * routes into different bays of it share the stretch to it), in the frequency table. 19: routes
  * say whether they're drawn in their own colour (`brand`, in place of `category`), and carry their
  * stops and weekday speeds. 20: weekday figures for the regular week in the feed's first 5 weeks
- * (schedule/frequency.ts → regularWeek), not its longest timetable period. 21: routes can be lines
- * only (`vehicles: false`). 22: feed-specific route keys can use GTFS route_id, with the rider-facing
- * short name stored separately.
+ * (schedule/frequency.ts → regularWeek), not its longest timetable period. 21: bays' letters from
+ * OSM where the GTFS has none. 22: track-level routes are kind "track" (in place of "skytrain"),
+ * whatever their mode, and stations list their platforms without a parent station (`stops`).
+ * 23: routes can be lines only (`vehicles: false`), and feed-specific route keys can use GTFS
+ * route_id with the rider-facing short name stored separately.
  */
-const PLAN_FORMAT = 22;
+const PLAN_FORMAT = 23;
 
 const roadsFile = (feed: string) => join(feedPaths(feed).roads, "latest.json");
 
@@ -182,6 +198,9 @@ async function inputsHash(feed: string): Promise<string> {
       `${JSON.stringify(stripComments(JSON.parse(await readFile(f, "utf8"))))}\n`,
     );
   h.update(`roads ${(await roadsStamp(feed)) ?? "none"}\n`);
+  h.update(`osm-stops ${JSON.stringify(await readOsmStopsConfig())}\n`);
+  const osmStops = feedPaths(feed).osmStops;
+  if (await exists(osmStops)) h.update(await readFile(osmStops));
   return h.digest("hex").slice(0, 16);
 }
 
@@ -194,46 +213,31 @@ interface StopTimeRow {
   access: number;
 }
 
+/** `loadRoads`: the feed's road graph, asked for only when it has bus routes to match to it. */
 export async function buildPlan(
   zipPath: string,
   feed: FeedInfo,
-  roads?: RoadGraph,
+  loadRoads?: () => Promise<RoadGraph | undefined>,
+  osm?: { stops: OsmBusStop[]; settings: OsmStopSettings },
 ): Promise<ServicePlan> {
   const routeCfg = await readFeedRoutes(feed.id);
   const gtfsDataset = feed.dataset;
 
   const [info] = await readCsvAll(zipPath, "feed_info.txt");
   if (!info) throw new Error("feed_info.txt missing");
-  // Service days and times are computed in TIMEZONE (packages/transit-core/src/time.ts), so every
-  // feed has to be in it until the engine works out service dates per feed (docs/DESIGN.md#feeds-operators-and-rail-networks).
-  // equivalentTimezones and statedTimezone validate GTFS metadata; service times still use feed.timezone.
+  // Service times use the feed's configured zone. BC Ferries declares Los Angeles in agency.txt
+  // but publishes local BC times, so its statedTimezone is accepted as metadata only.
   const zones = new Set([
     feed.timezone,
-    ...(feed.equivalentTimezones ?? []),
     ...("url" in feed.static && feed.static.statedTimezone ?
       [feed.static.statedTimezone]
     : []),
   ]);
   for (const a of await readCsvAll(zipPath, "agency.txt"))
-    if (!zones.has(a.agency_timezone!) || feed.timezone !== TIMEZONE)
+    if (!zones.has(a.agency_timezone!))
       throw new Error(
-        `${feed.id}: agency ${a.agency_name} is in ${a.agency_timezone}, not one of its configured time zones (${[...zones].join(", ")}); only ${TIMEZONE} is supported`,
+        `${feed.id}: agency ${a.agency_name} is in ${a.agency_timezone}, not one of its configured time zones (${[...zones].join(", ")})`,
       );
-  for (const z of feed.equivalentTimezones ?? []) {
-    const at = firstOffsetDifference(
-      z,
-      feed.timezone,
-      serviceDayStart(serviceDate(info.feed_start_date!), feed.timezone),
-      serviceDayStart(
-        addDays(serviceDate(info.feed_end_date!), 2),
-        feed.timezone,
-      ),
-    );
-    if (at !== undefined)
-      throw new Error(
-        `${feed.id}: ${z} and ${feed.timezone} have different UTC offsets at ${new Date(at).toISOString()}, so ${z} can no longer be taken as ${feed.timezone} (feed.json → equivalentTimezones)`,
-      );
-  }
 
   // Routes: every one in the feed, as routes.json overrides or excludes them (matched by name), keyed as feed.json says.
   const selected = selectRoutes(
@@ -252,6 +256,10 @@ export async function buildPlan(
   const routeByGtfsId = new Map(
     selected.routes.flatMap((r) => gtfsRouteIds(r).map((id) => [id, r])),
   );
+  const roads =
+    selected.routes.some((r) => r.kind === "bus") ?
+      await loadRoads?.()
+    : undefined;
 
   // Trips on those routes.
   interface RawTrip {
@@ -330,8 +338,34 @@ export async function buildPlan(
     const platform =
       row.platform_code || /@\s*Platform\s+(\w+)/i.exec(s.name)?.[1];
     if (platform) s.platform = platform;
+    // A platform takes its parent station's zone (GTFS stops.txt → stop_timezone).
+    const zone =
+      (row.parent_station && allStops.get(row.parent_station)?.stop_timezone)
+      || row.stop_timezone;
+    if (zone && zone !== feed.timezone) s.timezone = zone;
     stopIndex.set(id, stops.length);
     stops.push(s);
+  }
+  // A bay's letter from its OSM node where neither the GTFS nor the name has one (Okanagan-Shuswap's
+  // "Downtown Exchange" bays are OSM's "Downtown Exchange A" …). The node itself is the registry's
+  // osm-node ref, not the plan's: every stop's would add 7% to TransLink's plan.
+  if (osm) {
+    const matches = matchOsmStops(stops, osm.stops, osm.settings);
+    let bays = 0;
+    for (const [i, m] of matches.entries()) {
+      const s = stops[i]!;
+      if (!m) continue;
+      // Not where the name says what the bay is ("… @ Unloading Only"): OSM's 22nd Street
+      // Station unloading bay is "9".
+      const named = !!s.name.split("@")[1]?.trim();
+      if (m.bay && isBay(s.name) && bayNumber(s) === undefined && !named) {
+        s.platform = m.bay;
+        bays++;
+      }
+    }
+    log(
+      `Matched ${matches.filter(Boolean).length} of ${stops.length} stops to OSM bus stops; ${bays} bays numbered from them`,
+    );
   }
 
   // Shapes used.
@@ -504,10 +538,14 @@ export async function buildPlan(
     if (!row) continue;
     stations.push({
       id,
-      name: stationName(row.stop_name!),
+      name: stationName(row.stop_name!, feed.stationNames),
       lon: Number(row.stop_lon),
       lat: Number(row.stop_lat),
       routes: [...rs],
+      // A platform without a parent station is a station of its own until grouped below.
+      ...(row.parent_station || row.location_type === "1" ?
+        {}
+      : { stops: [id] }),
     });
   }
   // Merge same-named stations close together (e.g. standalone WCE stops beside the SkyTrain
@@ -516,10 +554,15 @@ export async function buildPlan(
     stations.sort(
       (a, b) => b.routes.length - a.routes.length || a.id.localeCompare(b.id),
     ),
-  ).map(([first, ...rest]) => ({
-    ...first!,
-    routes: [...new Set([first!, ...rest].flatMap((s) => s.routes))],
-  }));
+  ).map(([first, ...rest]) => {
+    const all = [first!, ...rest];
+    const platforms = all.flatMap((s) => s.stops ?? []);
+    return {
+      ...first!,
+      routes: [...new Set(all.flatMap((s) => s.routes))],
+      ...(platforms.length ? { stops: platforms } : {}),
+    };
+  });
   stations.length = 0;
   stations.push(...merged.sort((a, b) => a.name.localeCompare(b.name)));
 
@@ -651,27 +694,45 @@ export function interpolateMissing(times: number[], dist: number[]): number[] {
   return out;
 }
 
-/** A feed's manifest: every version built, and where they run, from its plans. */
+/**
+ * A feed's manifest: every version built, and where they run, from its plans. Versions shadowed by
+ * newer ones (built before one was, or whose GTFS is gone) are removed.
+ */
 export async function buildManifest(feed: string): Promise<FeedManifest> {
   const out = feedPaths(feed).out;
-  const feeds: FeedManifest["feeds"] = [];
-  let coverage: FeedManifest["coverage"] = null;
+  const built: { dir: string; entry: FeedManifestEntry }[] = [];
   const dirs = (await exists(out)) ? await readdir(out) : [];
   for (const v of dirs.sort()) {
     const p = join(out, v, "plan.json");
     if (!(await exists(p))) continue;
     const plan = await readPlanCore(p);
+    built.push({
+      dir: v,
+      entry: {
+        version: plan.feedVersion,
+        start: plan.feedStart,
+        end: plan.feedEnd,
+        path: feedDataPath(feed, plan.feedVersion, "plan.json"),
+        builtAt: plan.builtAt,
+      },
+    });
+  }
+  const shadowed = new Set(shadowedVersions(built.map((b) => b.entry)));
+  const feeds: FeedManifest["feeds"] = [];
+  let coverage: FeedManifest["coverage"] = null;
+  for (const { dir, entry } of built) {
+    if (shadowed.has(entry)) {
+      await rm(join(out, dir), { recursive: true, force: true });
+      log(`${feed}: removed ${dir}, a newer version covers all its dates`);
+      continue;
+    }
     coverage = unionBounds(
       coverage,
-      planCoverage(await readPlan(p, { trips: false })),
+      planCoverage(
+        await readPlan(join(PUBLIC_DIR, entry.path), { trips: false }),
+      ),
     );
-    feeds.push({
-      version: plan.feedVersion,
-      start: plan.feedStart,
-      end: plan.feedEnd,
-      path: feedDataPath(feed, plan.feedVersion, "plan.json"),
-      builtAt: plan.builtAt,
-    });
+    feeds.push(entry);
   }
   const manifest: FeedManifest = {
     schema: 1,
@@ -685,28 +746,60 @@ export async function buildManifest(feed: string): Promise<FeedManifest> {
 
 async function buildFeed(feed: FeedInfo, force: boolean): Promise<void> {
   const raw = feedPaths(feed.id).raw;
-  const versions = (await exists(raw)) ? await readdir(raw) : [];
+  const zips: {
+    dir: string;
+    version: string;
+    start: ServiceDate;
+    end: ServiceDate;
+  }[] = [];
+  for (const v of ((await exists(raw)) ? await readdir(raw) : []).sort()) {
+    const zip = join(raw, v, "google_transit.zip");
+    if (!(await exists(zip))) continue;
+    const [info] = await readCsvAll(zip, "feed_info.txt");
+    if (!info) throw new Error(`${zip}: feed_info.txt missing`);
+    zips.push({
+      dir: v,
+      version: info.feed_version!,
+      start: serviceDate(info.feed_start_date!),
+      end: serviceDate(info.feed_end_date!),
+    });
+  }
+  const shadowed = new Set(shadowedVersions(zips));
   const inputs = await inputsHash(feed.id);
   let built = 0;
   let roads: Promise<RoadGraph | undefined> | undefined;
-  for (const v of versions.sort()) {
-    const zip = join(raw, v, "google_transit.zip");
-    if (!(await exists(zip))) continue;
-    const out = join(feedPaths(feed.id).out, v, "plan.json");
+  const osmStops = await readOsmBusStops(feed.id);
+  const osm = osmStops && {
+    stops: osmStops,
+    settings: await readOsmStopsConfig(),
+  };
+  for (const z of zips) {
+    if (shadowed.has(z)) {
+      log(
+        `${feed.id}: ${z.dir} not built, a newer version covers all its dates`,
+      );
+      continue;
+    }
+    const zip = join(raw, z.dir, "google_transit.zip");
+    const out = join(feedPaths(feed.id).out, z.dir, "plan.json");
     const was =
       (await exists(out)) ?
         ((await readPlanCore(out)).inputs ?? "none")
       : undefined;
     if (!force && was === inputs) continue;
     log(
-      `${feed.id}: building plan for feed ${v}${
+      `${feed.id}: building plan for feed ${z.dir}${
         force ? ""
         : was === undefined ? " (new)"
         : " (config or plan format changed)"
       }`,
     );
-    roads ??= loadRoads(feed.id);
-    const plan = await buildPlan(zip, feed, await roads);
+    const plan = await buildPlan(
+      zip,
+      feed,
+      () => (roads ??= loadRoads(feed.id)),
+      osm,
+    );
     plan.inputs = inputs;
     const size = await writePlan(out, plan);
     log(`Wrote ${out} and its parts (${(size / 1e6).toFixed(1)} MB)`);

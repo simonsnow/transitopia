@@ -22,8 +22,16 @@ import {
 import {
   feedForDate,
   patternStarts,
+  type FeedManifest,
+  isTrainLine,
+  type Bounds,
   type PlanRoute,
+  type ServicePlan,
 } from "@transitopia/transit-core/plan/types.ts";
+import {
+  isServiceAlert,
+  type RtRouteAlert,
+} from "@transitopia/transit-core/rt/changes.ts";
 import type {
   PreparedPlan,
   ScheduleCorrections,
@@ -59,11 +67,12 @@ import type { BusHub } from "@transitopia/transit-core/plan/exchanges.ts";
 import {
   PlanStore,
   displayServiceDate,
-  type FeedManifests,
   hubsOf,
   mergeCorrections,
   placeOfStop,
+  shapePathsOf,
 } from "./plans.ts";
+import { PLAN_TILE_LAYERS } from "@transitopia/transit-core/plan/tiles.ts";
 import { RtClient, type RtMode } from "./rt.ts";
 import { AisClient } from "./ais.ts";
 import { LivePoller } from "./live.ts";
@@ -74,9 +83,11 @@ import {
   applyRouteFilter,
   applyStopsVisibility,
   fadeColor,
+  NO_SHARED_STOPS,
   removeSources,
   setFerryPair,
   setRouteColors,
+  type SharedStops,
 } from "./layers/static.ts";
 import {
   addTrackDebugLayers,
@@ -87,10 +98,12 @@ import {
   setDebugPlatforms,
   setRailFocus,
 } from "./layers/tracks.ts";
+import { applyLineVisibility } from "./layers/order.ts";
 import { BusFrequencyLayer, nowWindowStart } from "./layers/bus-frequency.ts";
 import type { VehicleLayer } from "./layers/vehicles.ts";
 import { sharedEnds, type Place } from "./url.ts";
 import type { SegmentContext } from "./places.ts";
+import { serviceAlert, type ServiceAlert } from "./alerts.ts";
 
 /** A kind of day in the feed, with how often the route runs in each hour (DAY_HOURS). */
 export interface RouteDay {
@@ -111,6 +124,8 @@ export interface SegmentInfo extends SegmentContext {
     | undefined;
   /** SkyTrain's line pieces (their feature ids in the plan's tiles) it runs along, once they're in. */
   rail: ReadonlySet<number> | undefined;
+  /** Other trains' shape pieces (feature ids in the tiles' `routes` layer, `shapePieces`) it runs along. */
+  shapes: ReadonlySet<number>;
   /** The hubs (`hubsOf`) its places were worked out with. */
   hubs: BusHub[];
   /** Its `sharedDays`, by the date they're from. */
@@ -135,6 +150,8 @@ export interface FeedVehicles {
 }
 
 const NO_IDS: ReadonlySet<number> = new Set();
+/** Each plan's train line keys (railAlertsAt). */
+const railRoutesOf = new WeakMap<ServicePlan, ReadonlySet<string>>();
 
 export class FeedSlot {
   readonly feed: string;
@@ -145,6 +162,9 @@ export class FeedSlot {
   readonly store: PlanStore;
   readonly rt: RtClient;
   readonly ais: AisClient;
+  /** `linesInView`'s last answer. */
+  private inViewMemo:
+    { plan: ServicePlan; view: Bounds; lines: ReadonlySet<string> } | undefined;
   /** Its live endpoint's poll (GET /feeds/<id>/live): buses, service changes and AIS. */
   readonly live: LivePoller;
   /** The rail network's track, where the feed runs on one, once loaded. */
@@ -156,6 +176,11 @@ export class FeedSlot {
   frequencyLayer: BusFrequencyLayer | undefined;
   /** Its routes (keys) whose every group is hidden. */
   hidden: ReadonlySet<string> = new Set();
+  /**
+   * Its stops other loaded feeds share: a stop several feeds serve is drawn once, from all their
+   * routes (docs/DESIGN.md#shared-stops; the engine's `syncSharedStops`).
+   */
+  sharedStops: SharedStops = NO_SHARED_STOPS;
   /** Its plan's tiles in view have loaded since its lines' source was (re)added. */
   linesReady = false;
   /** The ferry berth pair last applied to the map (re-applied after the style reloads). */
@@ -174,6 +199,9 @@ export class FeedSlot {
   /** SkyTrain pieces last marked as on a combined route (`syncRailFocus`), and for what. */
   private railFocused: ReadonlySet<number> = NO_IDS;
   private railFocusFor: ReadonlySet<number> | undefined;
+  /** Likewise its shape pieces (`shapePieces`). */
+  private shapesFocused: ReadonlySet<number> = NO_IDS;
+  private shapesFocusFor: ReadonlySet<number> | undefined;
   /** Per plan and route: its day types and hourly frequencies (they don't change with the time). */
   private routeDayCache = new WeakMap<PreparedPlan, Map<string, RouteDay[]>>();
   /** Per plan and combined route (`Place` id): what its card and the map's focus need (`segmentInfo`). */
@@ -192,11 +220,11 @@ export class FeedSlot {
 
   constructor(
     config: FeedConfig,
-    manifests: FeedManifests,
+    manifest: FeedManifest,
     urls: { dataBase: string; apiBase: string | undefined },
   ) {
     const store = PlanStore.create(
-      manifests,
+      manifest,
       urls.dataBase,
       urls.apiBase,
       config,
@@ -301,10 +329,23 @@ export class FeedSlot {
       return false;
     this.hidden = hidden;
     if (map) {
-      applyRouteFilter(map, this.ids, this.hidden);
+      applyRouteFilter(map, this.ids, this.hidden, this.sharedStops);
       applyTrackFilter(map, this.ids, this.hidden);
     }
     return true;
+  }
+
+  /** Set its shared stops, and filter its stops on the map by them (when `map` is given). */
+  setSharedStops(shared: SharedStops, map: MlMap | undefined): void {
+    const same = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+      a.size === b.size && [...a].every((s) => b.has(s));
+    if (
+      same(shared.hidden, this.sharedStops.hidden)
+      && same(shared.kept, this.sharedStops.kept)
+    )
+      return;
+    this.sharedStops = shared;
+    if (map) applyRouteFilter(map, this.ids, this.hidden, this.sharedStops);
   }
 
   /**
@@ -428,6 +469,10 @@ export class FeedSlot {
         stopIds: [...stops].map((i) => plan.stops[i]!.id),
         corridors: undefined,
         rail: undefined,
+        shapes:
+          segment ?
+            segmentSteps(plan, segment, (p) => shapePathsOf(pp).get(p))
+          : NO_IDS,
         hubs,
         days: {},
         onSegment: (v) => {
@@ -453,7 +498,7 @@ export class FeedSlot {
     }
     if (seg && !info.rail) {
       const rail =
-        seg.routes.some((r) => pp.routes.get(r)?.mode === "skytrain") ?
+        seg.routes.some((r) => pp.routes.get(r)?.kind === "track") ?
           this.store.railPathsFor(pp)
         : null;
       if (rail !== undefined)
@@ -463,22 +508,42 @@ export class FeedSlot {
   }
 
   /**
-   * Keep the combined route's SkyTrain pieces marked (`setRailFocus`): those of the last ones marked
-   * it no longer has unmarked, and after the lines' source was re-created (`invalidateLines`),
-   * every one marked again, since MapLibre keeps state by feature id across new data.
+   * Keep the combined route's SkyTrain pieces and shape pieces marked (`setRailFocus`): those of the
+   * last ones marked it no longer has unmarked, and after the lines' source was re-created
+   * (`invalidateLines`), every one marked again, since MapLibre keeps state by feature id across
+   * new data.
    */
-  syncRailFocus(map: MlMap, want: ReadonlySet<number> = NO_IDS): void {
-    if (want === this.railFocusFor) return;
-    const was = this.railFocused;
-    setRailFocus(
-      map,
-      this.ids,
-      [...was].filter((id) => !want.has(id)),
-      false,
-    );
-    setRailFocus(map, this.ids, want, true);
-    this.railFocused = want;
-    this.railFocusFor = want;
+  syncRailFocus(
+    map: MlMap,
+    want: ReadonlySet<number> = NO_IDS,
+    shapes: ReadonlySet<number> = NO_IDS,
+  ): void {
+    if (want !== this.railFocusFor) {
+      const was = this.railFocused;
+      setRailFocus(
+        map,
+        this.ids,
+        [...was].filter((id) => !want.has(id)),
+        false,
+      );
+      setRailFocus(map, this.ids, want, true);
+      this.railFocused = want;
+      this.railFocusFor = want;
+    }
+    if (shapes !== this.shapesFocusFor) {
+      const layer = PLAN_TILE_LAYERS.routes;
+      const was = this.shapesFocused;
+      setRailFocus(
+        map,
+        this.ids,
+        [...was].filter((id) => !shapes.has(id)),
+        false,
+        layer,
+      );
+      setRailFocus(map, this.ids, shapes, true, layer);
+      this.shapesFocused = shapes;
+      this.shapesFocusFor = shapes;
+    }
   }
 
   /**
@@ -496,6 +561,8 @@ export class FeedSlot {
       force: boolean;
       hiddenGroups: ReadonlySet<RouteGroup>;
       showStops: boolean;
+      /** Route lines are drawn (the layers panel's Route lines "on"). */
+      showLines: boolean;
       debug: boolean;
       vehicles: VehicleLayer;
       isDisposed: () => boolean;
@@ -514,7 +581,17 @@ export class FeedSlot {
     // Start loading its places file, whose grouping replaces the plan's (syncHubs).
     store.placesFor(pp);
     this.shownHubs = hubsOf(pp.plan);
-    if (addStaticLayers(map, ids, pp.plan, tiles, opts.theme, this.hidden))
+    if (
+      addStaticLayers(
+        map,
+        ids,
+        pp.plan,
+        tiles,
+        opts.theme,
+        this.hidden,
+        this.sharedStops,
+      )
+    )
       this.linesReady = false;
     applyStopsVisibility(map, ids, opts.showStops);
     if (!pp.plan.corridorInfo) this.frequencyLayer = undefined;
@@ -522,10 +599,12 @@ export class FeedSlot {
       this.frequencyLayer = new BusFrequencyLayer(pp.plan, ids);
     this.frequencyLayer?.invalidate(map);
     this.railFocusFor = undefined;
+    this.shapesFocusFor = undefined;
     this.ferryPair = undefined;
     // SkyTrain's track, in the tiles of a feed with track-level rail (they replace its GTFS shapes).
     addTrackLayers(map, ids, pp.plan, opts.theme);
     applyTrackFilter(map, ids, this.hidden);
+    applyLineVisibility(map, ids.layer, opts.showLines);
     if (opts.debug && this.tracks) {
       addTrackDebugLayers(map, ids, this.tracks, opts.theme);
       const plan = pp.plan;
@@ -624,7 +703,7 @@ export class FeedSlot {
    * changes and real-time delays, and real-time buses where there are fixes (rt.ts). `visible` limits
    * which routes are computed (keys; undefined: all), and `selected` names its selected vehicle (by
    * its id), whose delay is always worked out. With `place`, a card needs every bus's delay (its
-   * departure times), not only those of buses shown as estimates. A scenario mixes in no real data.
+   * departure times), not only those of buses shown as estimates.
    * With `within`, only vehicles that may be in its area are worked out (viewport culling; its
    * `except` are route keys). `kind` is which of its vehicles: its buses (real time, and estimates
    * carrying their delays) or the rest (trains and ferries, with AIS), each recomputed at its own
@@ -637,34 +716,30 @@ export class FeedSlot {
       visible: Set<string> | undefined;
       selected: (id: string) => boolean;
       place: boolean;
-      scenario: boolean;
       within: Within | undefined;
     },
   ): FeedVehicles {
     const { store, rt, ais } = this;
-    const { scenario } = opts;
     const pp = store.planFor(this.displayDate(t));
     const routes = this.routesOfKind(opts.kind, opts.visible, pp);
     if (opts.kind === "other") {
       // Trains and ferries: the timetable, shifted by AIS fixes and service changes.
       let byDate: Map<ServiceDate, ScheduleCorrections> | undefined;
       let aisUsed = false;
-      if (!scenario) {
-        const today = localDate(t, this.tz);
-        for (const date of [addDays(today, -1), today]) {
-          // The day before: only its trips still running.
-          const dpp = store.planFor(
-            date,
-            date === today ? 0 : (t - this.dayStart(date)) / 1000,
-          );
-          const fixes = dpp && ais.correctionsFor(date, dpp, t);
-          if (!fixes) continue;
-          aisUsed = true;
-          byDate = new Map(byDate);
-          byDate.set(date, fixes);
-        }
-        byDate = this.withCancellations(t, byDate);
+      const today = localDate(t, this.tz);
+      for (const date of [addDays(today, -1), today]) {
+        // The day before: only its trips still running.
+        const dpp = store.planFor(
+          date,
+          date === today ? 0 : (t - this.dayStart(date)) / 1000,
+        );
+        const fixes = dpp && ais.correctionsFor(date, dpp, t);
+        if (!fixes) continue;
+        aisUsed = true;
+        byDate = new Map(byDate);
+        byDate.set(date, fixes);
       }
+      byDate = this.withCancellations(t, byDate);
       this.corrections.other = byDate;
       return {
         vehicles: store.vehiclesAt(t, routes, byDate, opts.within),
@@ -675,32 +750,25 @@ export class FeedSlot {
     }
     // Buses drawn from RT but outside the area (not worked out).
     const outside = new Set<string>();
-    const live =
-      scenario ?
-        { mode: "estimated" as const, vehicles: undefined }
-      : rt.vehiclesAt(
-          t,
-          pp,
-          routes,
-          opts.selected,
-          opts.within && { ...opts.within, outside },
-        );
+    const live = rt.vehiclesAt(
+      t,
+      pp,
+      routes,
+      opts.selected,
+      opts.within && { ...opts.within, outside },
+    );
     // RT delays carried forward: schedule estimates continue from where buses really were. Of a
     // bus drawn from RT (here or outside the area) only a place card needs the delay (its departure
     // times); the map draws an estimate only for a bus that isn't (below), so the rest are left out.
-    const carry =
-      scenario ? undefined : (
-        rt.delayCorrections(
-          t,
-          pp,
-          live.vehicles && !opts.place ?
-            new Set([...live.vehicles.map((v) => v.id), ...outside])
-          : undefined,
-        )
-      );
+    const carry = rt.delayCorrections(
+      t,
+      pp,
+      live.vehicles && !opts.place ?
+        new Set([...live.vehicles.map((v) => v.id), ...outside])
+      : undefined,
+    );
     // Bus trips the feed cancelled: no schedule estimates for them.
-    const byDate =
-      scenario ? undefined : this.withCancellations(t, carry?.byDate);
+    const byDate = this.withCancellations(t, carry?.byDate);
     const scheduled = store.vehiclesAt(t, routes, byDate, opts.within);
     // An estimate carrying a bus's RT delay stands for that bus: it keeps the RT vehicle's id and
     // number, so a selection (or follow) carries across the hand-over, and back at the next fix.
@@ -799,15 +867,97 @@ export class FeedSlot {
   }
 
   /**
+   * Its train line alerts that change how a line runs, at t, about lines with a station in `view`
+   * (every line without one): the time bar's badge (packages/transit-core/DESIGN.md#train-alerts).
+   */
+  serviceAlertsAt(t: number, view: Bounds | undefined): ServiceAlert[] {
+    const at = this.railAlertsAt(t);
+    if (!at) return [];
+    const inView = view && this.linesInView(at.pp.plan, view);
+    return at.alerts
+      .filter(isServiceAlert)
+      .map((a) => this.alertSnapshot(a, at.pp, t, inView))
+      .filter((a) => a.routes.length);
+  }
+
+  /** A train line's alerts that change how it runs, at t (its card). */
+  lineAlertsAt(routeKey: string, t: number): ServiceAlert[] {
+    const at = this.railAlertsAt(t);
+    if (!at) return [];
+    return at.alerts
+      .filter(
+        (a) =>
+          isServiceAlert(a) && a.entities.some((e) => e.routeKey === routeKey),
+      )
+      .map((a) => this.alertSnapshot(a, at.pp, t));
+  }
+
+  /** Every train line alert naming one of these stops (a station's platforms) at t, service changes first (its card). */
+  stopAlertsAt(stopIds: ReadonlySet<string>, t: number): ServiceAlert[] {
+    const at = this.railAlertsAt(t);
+    if (!at || !stopIds.size) return [];
+    return at.alerts
+      .filter((a) => a.stopIds.some((id) => stopIds.has(id)))
+      .map((a) => this.alertSnapshot(a, at.pp, t))
+      .sort((a, b) => Number(b.service) - Number(a.service));
+  }
+
+  /** The alerts about its train lines that apply at t, with the plan they're read against. */
+  private railAlertsAt(
+    t: number,
+  ): { pp: PreparedPlan; alerts: RtRouteAlert[] } | undefined {
+    const pp = this.store.planFor(this.displayDate(t));
+    if (!pp) return undefined;
+    let rail = railRoutesOf.get(pp.plan);
+    if (!rail)
+      railRoutesOf.set(
+        pp.plan,
+        (rail = new Set(pp.plan.routes.filter(isTrainLine).map((r) => r.key))),
+      );
+    const alerts = this.rt.alertsAt(rail, t);
+    return alerts.length ? { pp, alerts } : undefined;
+  }
+
+  /** An alert as shown, about its train lines (those in `only`, when given). */
+  private alertSnapshot(
+    a: RtRouteAlert,
+    pp: PreparedPlan,
+    t: number,
+    only?: ReadonlySet<string>,
+  ): ServiceAlert {
+    const alert = serviceAlert(a, this.feed, pp.routes, this.tz, t);
+    alert.routes = alert.routes.filter(
+      (r) => isTrainLine(r) && (!only || only.has(r.key)),
+    );
+    return alert;
+  }
+
+  /** Its lines with a station in view, kept for the last plan and view asked about. */
+  private linesInView(plan: ServicePlan, view: Bounds): ReadonlySet<string> {
+    const memo = this.inViewMemo;
+    if (memo?.plan === plan && memo.view === view) return memo.lines;
+    const lines = new Set<string>();
+    for (const s of plan.stations)
+      if (
+        s.lon >= view[0]
+        && s.lon <= view[2]
+        && s.lat >= view[1]
+        && s.lat <= view[3]
+      )
+        for (const r of s.routes) lines.add(r);
+    this.inViewMemo = { plan, view, lines };
+    return lines;
+  }
+
+  /**
    * SeaBus route lines: the berth pair in use on the day shown at t solid, the other dotted (set on
    * the map when it changes, and `map` is given: the style is ready).
    */
-  syncFerryPair(map: MlMap | undefined, t: number, scenario: boolean): void {
+  syncFerryPair(map: MlMap | undefined, t: number): void {
     const date = this.displayDate(t);
     const pp = this.store.planFor(date);
     const ferry = pp?.plan.ferry;
-    const pair =
-      ferry ? (!scenario && this.ais.pairFor(date, pp)) || ferry.default : null;
+    const pair = ferry ? this.ais.pairFor(date, pp) || ferry.default : null;
     if (pair !== this.ferryPair && map) {
       this.ferryPair = pair;
       setFerryPair(map, this.ids, pair ?? undefined);

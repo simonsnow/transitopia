@@ -71,10 +71,11 @@ describe("RtClient recorded hours", () => {
     vi.useRealTimers();
   });
 
-  const day0 = serviceDayStart(serviceDate("20261020"));
+  const TZ = config.feed.timezone;
+  const day0 = serviceDayStart(serviceDate("20261020"), TZ);
   const day: [number, number] = [day0, day0 + 24 * 3600_000];
   const hourId = (t: number) => {
-    const w = toWallTime(t);
+    const w = toWallTime(t, TZ);
     const pad = (n: number) => String(n).padStart(2, "0");
     return `${w.year}-${pad(w.month)}-${pad(w.day)}T${pad(w.hour)}`;
   };
@@ -104,7 +105,7 @@ describe("RtClient recorded hours", () => {
         if (failOnce.delete(key)) return new Response("", { status: 500 });
         const date = u.searchParams.get("date")!;
         const start =
-          serviceDayStart(serviceDate(date.replaceAll("-", "")))
+          serviceDayStart(serviceDate(date.replaceAll("-", "")), TZ)
           + Number(u.searchParams.get("hour")) * 3600_000;
         const line = (t: number) =>
           encodeSnapshot({
@@ -188,5 +189,20 @@ describe("RtClient recorded hours", () => {
     vi.setSystemTime(Date.now() + 60_000);
     expect(await show(t)).toEqual(["loading", "recorded"]);
     expect(requested).toEqual([id, id]);
+  });
+
+  it("loads the hour for a time just before the live buffer starts", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = at(9);
+    vi.setSystemTime(now);
+    const { client, requested, show } = await setup();
+    // The page opened a few seconds ago, on a link to a minute before then.
+    client.acceptLive(live(now - 5_000, [{ ...bus, ts: now - 5_000 }]), now);
+    const t = now - 60_000;
+    expect(await show(t)).toEqual(["loading", "recorded"]);
+    expect(requested).toEqual([hourId(t)]);
+    // Times the live buffer covers don't load recorded hours.
+    expect(await show(now)).toEqual(["live", "live"]);
+    expect(requested).toEqual([hourId(t)]);
   });
 });

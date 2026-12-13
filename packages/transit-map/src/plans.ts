@@ -23,10 +23,14 @@ import type {
   ObservationFile,
   ObservationIndex,
 } from "@transitopia/transit-core/corrections/types.ts";
-import type { PlacesFile, PlacesIndex } from "@transitopia/shared/features.ts";
+import {
+  parseKey,
+  type PlacesFile,
+  type PlacesIndex,
+} from "@transitopia/shared/features.ts";
 import { baysFromPlaces, hubsFromPlaces } from "./hubs.ts";
+import { busStopTicks } from "@transitopia/transit-core/plan/bus-stops.ts";
 import { type BusHub } from "@transitopia/transit-core/plan/exchanges.ts";
-import type { ScenarioManifest } from "@transitopia/transit-core/scenario/types.ts";
 import {
   preparePlan,
   scheduledVehicles,
@@ -70,6 +74,10 @@ import {
   type PublishedTrips,
 } from "@transitopia/transit-core/plan/published.ts";
 import { activeServices } from "@transitopia/transit-core/gtfs/calendar.ts";
+import {
+  shapePiecePaths,
+  shapePieces,
+} from "@transitopia/transit-core/plan/tiles.ts";
 import {
   stationsAndHubs,
   type PlaceOf,
@@ -135,7 +143,6 @@ export class PlanStore {
   private railPaths = new Map<string, Map<number, PathStep[]> | null>();
   private movementFiles = new Map<string, MovementsFile | null>();
   private playbacks = new Map<string, TrainPlayback>();
-  private preview: Record<string, string> = {};
   private dispatchIndex: DispatchIndex | null | undefined;
   /** Live dispatch versions (the RT service), which take precedence over the static index. */
   private liveDispatch: DispatchIndex["byDate"] = {};
@@ -149,8 +156,6 @@ export class PlanStore {
   >();
 
   readonly manifest: FeedManifest;
-  /** Set when viewing a scenario (?scenario=<name>). */
-  readonly scenario: ScenarioManifest | undefined;
   /** URL prefix of the published data (manifest paths are relative to it), ending in "/". */
   readonly dataBase: string;
   /** URL prefix of the RT service, or undefined for schedules only. */
@@ -164,14 +169,12 @@ export class PlanStore {
     base: string,
     apiBase: string | undefined,
     config: Pick<FeedConfig, "kinematics" | "rail" | "feed">,
-    scenario?: ScenarioManifest,
   ) {
     this.manifest = manifest;
     this.dataBase = base;
     this.apiBase = apiBase;
     this.config = config;
     this.tz = config.feed.timezone;
-    this.scenario = scenario;
   }
 
   /**
@@ -266,7 +269,7 @@ export class PlanStore {
   }
 
   /**
-   * The dispatch patch for a date (observations, disruptions; packages/transit-core/DESIGN.md#dispatcher): null if there is
+   * The dispatch patch for a date (observations; packages/transit-core/DESIGN.md#dispatcher): null if there is
    * none, undefined while loading. Patches are dispatched centrally, never in the browser.
    */
   private patchFor(date: ServiceDate): DispatchPatch | null | undefined {
@@ -277,14 +280,14 @@ export class PlanStore {
         fetch(url)
           .then((r) => (r.ok ? (r.json() as Promise<DispatchIndex>) : null))
           .catch(() => null);
-      // The static index (build:dispatch) and, unless viewing a scenario, the live one.
+      // The static index (build:dispatch) and the live one.
       void Promise.all([
         get(this.dataUrl(this.networkPath("dispatch/index.json"))),
-        this.scenario || !this.apiBase ?
-          null
-        : get(
+        !this.apiBase ? null : (
+          get(
             `${this.apiBase}networks/${encodeURIComponent(this.config.rail!.network)}/dispatch`,
-          ),
+          )
+        ),
       ]).then(([idx, live]) => {
         this.dispatchIndex = idx ?? { schema: 1, byDate: {} };
         if (live) this.liveDispatch = { ...live.byDate, ...this.liveDispatch };
@@ -292,21 +295,14 @@ export class PlanStore {
       });
       return undefined;
     }
-    const preview = this.preview[date];
-    const entry =
-      preview ?
-        {
-          version: preview,
-          path: `networks/${this.config.rail!.network}/dispatch/${date}/${preview}.json`,
-        }
-      : (this.liveDispatch[date] ?? this.dispatchIndex?.byDate[date]);
+    const entry = this.liveDispatch[date] ?? this.dispatchIndex?.byDate[date];
     if (!entry) return this.dispatchIndex ? null : undefined;
     const key = `${date}|${entry.version}`;
     const p = this.patches.get(key);
     if (p === undefined) {
       this.fetchOnce(
         key,
-        // Live and preview versions are served by the RT service, static ones with the data.
+        // Live versions are served by the RT service, static ones with the data.
         entry.path.startsWith("networks/") && this.apiBase ?
           `${this.apiBase}${entry.path}`
         : this.dataUrl(entry.path),
@@ -315,8 +311,6 @@ export class PlanStore {
           const patch = j as DispatchPatch;
           for (const u of patch.unmatched)
             console.warn(`Observation not applied (${u.reason}):`, u.obs);
-          for (const pr of patch.problems ?? [])
-            console.warn(`Disruption not fully applied: ${pr}`);
           return patch;
         },
       );
@@ -394,7 +388,6 @@ export class PlanStore {
    * none (no registry where the data was built, or a version not reconciled yet).
    */
   placesFor(pp: PreparedPlan): PlacesFile | null | undefined {
-    if (this.scenario) return null;
     const indexPath = feedDataPath(
       this.config.feed.id,
       undefined,
@@ -446,10 +439,8 @@ export class PlanStore {
     if (!loaded) return undefined;
     const index = this.movementIndexes.get(version);
     if (index === undefined) {
-      const entry = this.manifest.feeds.find((f) => f.version === version);
       const url = this.dataUrl(
-        entry?.movements
-          ?? feedDataPath(this.config.feed.id, version, "movements/index.json"),
+        feedDataPath(this.config.feed.id, version, "movements/index.json"),
       );
       this.fetchOnce(
         version,
@@ -504,23 +495,9 @@ export class PlanStore {
     return pb;
   }
 
-  /**
-   * Show these dispatch versions (service date → version) instead of the current ones: previews of
-   * corrections not confirmed yet (docs/DESIGN.md#corrections-and-previews, ?preview=<YYYYMMDD>:<version>).
-   */
-  setPreview(versions: Record<string, string>): void {
-    this.preview = { ...versions };
-    this.emit();
-  }
-
-  /** Dates shown with a preview version. */
-  get previewDates(): string[] {
-    return Object.keys(this.preview).sort();
-  }
-
   /** New live dispatch versions from the live endpoint (service date → version and path). */
   setLiveDispatch(pointer: Record<string, VersionPointer> | undefined): void {
-    if (!pointer || this.scenario) return;
+    if (!pointer) return;
     let changed = false;
     for (const [date, entry] of Object.entries(pointer)) {
       if (this.liveDispatch[date]?.version === entry.version) continue;
@@ -530,59 +507,33 @@ export class PlanStore {
     if (changed) this.emit();
   }
 
-  /** Disruptions in effect at instant t (epoch ms), from the dispatch patches of the days running then. */
-  noticesAt(t: number): string[] {
-    const out: string[] = [];
-    const today = localDate(t, this.tz);
-    for (const date of [addDays(today, -1), today]) {
-      const sec = (t - serviceDayStart(date, this.tz)) / 1000;
-      const patch = this.patchFor(date);
-      for (const n of patch?.notices ?? [])
-        if (sec >= n.from && sec <= n.to) out.push(`${n.text} (${n.source})`);
-    }
-    return out;
-  }
-
-  /**
-   * A feed's manifests: its own (data/feeds/<feed>/manifest.json), and with `scenario`, where the
-   * feed runs on a rail network, the scenario's (its plans replace the feed's own).
-   */
-  static async manifests(
+  /** A feed's manifest (data/feeds/<feed>/manifest.json). */
+  static async manifest(
     base: string,
-    config: Pick<FeedConfig, "rail" | "feed">,
-    scenario?: string,
-  ): Promise<FeedManifests> {
+    config: Pick<FeedConfig, "feed">,
+  ): Promise<FeedManifest> {
     const res = await fetchManifest(base, config.feed.id);
     if (!res.ok)
       throw new Error(
         `No timetable data for ${config.feed.name} (HTTP ${res.status}). Run "npm run data" first.`,
       );
-    const manifest = (await res.json()) as FeedManifest;
-    if (!scenario || !config.rail) return { manifest };
-    const sres = await fetch(
-      `${base}${networkDataPath(config.rail.network, `scenarios/${encodeURIComponent(scenario)}/manifest.json`)}`,
-    );
-    if (!sres.ok)
-      throw new Error(
-        `Scenario "${scenario}" isn't built (HTTP ${sres.status}). Run "npm run scenario -- ${scenario}".`,
-      );
-    return { manifest, scenario: (await sres.json()) as ScenarioManifest };
+    return (await res.json()) as FeedManifest;
   }
 
-  /** A store for a feed whose manifests are in (`manifests`). */
+  /** A store for a feed whose manifest is in (`manifest`). */
   static create(
-    m: FeedManifests,
+    m: FeedManifest,
     base: string,
     apiBase: string | undefined,
     config: Pick<FeedConfig, "kinematics" | "rail" | "feed">,
   ): PlanStore {
-    return new PlanStore(playedManifest(m), base, apiBase, config, m.scenario);
+    return new PlanStore(m, base, apiBase, config);
   }
 
   /** Track network to draw and route on, for a feed with track-level rail. */
   get tracksPath(): string | undefined {
     if (!this.rail) return undefined;
-    return this.scenario?.tracks ?? this.networkPath("infra/tracks.geojson");
+    return this.networkPath("infra/tracks.geojson");
   }
 
   /** Instants covered by the available feeds: first service day start to end of last service day. */
@@ -705,7 +656,7 @@ export class PlanStore {
    * caches may answer with the old build's files, in a format this code may not read.
    */
   private async checkManifest(): Promise<void> {
-    if (this.scenario || this.isRebuilt || this.checkingManifest) return;
+    if (this.isRebuilt || this.checkingManifest) return;
     this.checkingManifest = true;
     try {
       const res = await fetchManifest(this.dataBase, this.config.feed.id);
@@ -809,7 +760,7 @@ export class PlanStore {
         out.push(...pb.vehiclesAt(sec, date, routes));
         const nonRail = new Set(
           [...(routes ?? pp.routes.keys())].filter(
-            (k) => pp.routes.get(k)?.kind !== "skytrain",
+            (k) => pp.routes.get(k)?.kind !== "track",
           ),
         );
         out.push(
@@ -903,9 +854,7 @@ export function hubsOf(plan: ServicePlan): BusHub[] {
       plan,
       (c = {
         places,
-        // A plan published before plans carried `hubs` (until the next data build after a deploy,
-        // and in branch previews, which read production's data) has none: no exchanges, no crash.
-        hubs: places ? hubsFromPlaces(plan, places) : (plan.hubs ?? []),
+        hubs: places ? hubsFromPlaces(plan, places) : plan.hubs,
       }),
     );
   return c.hubs;
@@ -937,6 +886,132 @@ export function placesOf(plan: ServicePlan): PlacesFile | undefined {
   return placesOfPlan.get(plan);
 }
 
+/** A plan's stops by their registry features: each stop's ID, and each ID's stops. */
+export interface StopFeatures {
+  /** stop_id → its feature's ID. */
+  idOf: Map<string, string>;
+  /** Feature ID → its stop_ids here (one, unless a feature has two stops in a version). */
+  stopsOf: Map<string, string[]>;
+}
+
+const shapePathsCache = new WeakMap<ServicePlan, Map<number, PathStep[]>>();
+/**
+ * Each pattern's path over the pieces of its train's shape in the plan's tiles (`shapePieces`,
+ * numbered as the tiles were from the plan's core and its shapes), for a combined route's stretch.
+ */
+export function shapePathsOf(pp: PreparedPlan): Map<number, PathStep[]> {
+  let c = shapePathsCache.get(pp.plan);
+  if (!c)
+    shapePathsCache.set(
+      pp.plan,
+      (c = shapePiecePaths(
+        pp.plan,
+        shapePieces(pp.plan, (s) => pp.shapeCum.get(s)?.at(-1)),
+      )),
+    );
+  return c;
+}
+
+const stopFeaturesCache = new WeakMap<PlacesFile, StopFeatures>();
+/**
+ * A plan's stops by their registry features, from its places file (none without one). A stop
+ * several feeds serve has the same ID in each feed's places file (docs/DESIGN.md#shared-stops).
+ */
+export function stopFeatures(plan: ServicePlan): StopFeatures | undefined {
+  const places = placesOfPlan.get(plan);
+  return places && stopFeaturesOf(places);
+}
+
+/** A places file's stops by their features (`stopFeatures`). */
+export function stopFeaturesOf(places: PlacesFile): StopFeatures {
+  let c = stopFeaturesCache.get(places);
+  if (!c) {
+    c = { idOf: new Map(), stopsOf: new Map() };
+    for (const [stop, key] of Object.entries(places.stops)) {
+      const k = parseKey(key);
+      if (k?.form !== "id") continue;
+      c.idOf.set(stop, k.id);
+      let l = c.stopsOf.get(k.id);
+      if (!l) c.stopsOf.set(k.id, (l = []));
+      l.push(stop);
+    }
+    stopFeaturesCache.set(places, c);
+  }
+  return c;
+}
+
+/**
+ * Which loaded feed draws each stop that several of them serve (docs/DESIGN.md#shared-stops): its
+ * home feed (the places files' `homes`) where that feed's version has it, else the first feed with
+ * it, from each loaded feed's shown version's places file, in the engine's order. A feed's twins
+ * (docs/DESIGN.md#twin-stops), stops of one feed that are one feature, are drawn once too: the first
+ * in its places file. Returns, for each feed, its stops drawn as another stop, and for each of those
+ * the stop drawn instead.
+ */
+export function sharedStopOwners(
+  feeds: readonly { feed: string; places: PlacesFile | undefined }[],
+): Map<string, Map<string, { feed: string; stop: string }>> {
+  const out = new Map<string, Map<string, { feed: string; stop: string }>>(
+    feeds.map((f) => [f.feed, new Map()]),
+  );
+  const seen = new Map<
+    string,
+    { home: string; copies: { feed: string; stop: string }[] }
+  >();
+  for (const { feed, places } of feeds) {
+    if (!places) continue;
+    const homes = places.homes ?? {};
+    for (const [stop, id] of stopFeaturesOf(places).idOf) {
+      const copy = { feed, stop };
+      const s = seen.get(id);
+      if (s) s.copies.push(copy);
+      else seen.set(id, { home: homes[stop] ?? feed, copies: [copy] });
+    }
+  }
+  for (const { home, copies } of seen.values()) {
+    if (copies.length < 2) continue;
+    const owner = copies.find((c) => c.feed === home) ?? copies[0]!;
+    for (const c of copies)
+      if (c !== owner) out.get(c.feed)!.set(c.stop, owner);
+  }
+  return out;
+}
+
+const tickRoutesCache = new WeakMap<ServicePlan, Map<string, string[]>>();
+/** The routes (keys) with a tick at each of a plan's stops (by stop_id; `busStopTicks`). */
+export function tickRoutes(plan: ServicePlan): Map<string, string[]> {
+  let m = tickRoutesCache.get(plan);
+  if (!m) {
+    m = new Map();
+    for (const t of busStopTicks(plan)) {
+      const l = m.get(t.stop);
+      if (l) l.push(t.route);
+      else m.set(t.stop, [t.route]);
+    }
+    tickRoutesCache.set(plan, m);
+  }
+  return m;
+}
+
+/**
+ * For the stops several loaded feeds serve (`sharedStopOwners`), what each feed draws: per feed, its
+ * stops that it draws for others, each with the copies (other feeds' stops, or its twins) it draws.
+ */
+export function sharedStopCopies(
+  owners: ReturnType<typeof sharedStopOwners>,
+): Map<string, Map<string, { feed: string; stop: string }[]>> {
+  const out = new Map<string, Map<string, { feed: string; stop: string }[]>>();
+  for (const [feed, of] of owners)
+    for (const [stop, owner] of of) {
+      let mine = out.get(owner.feed);
+      if (!mine) out.set(owner.feed, (mine = new Map()));
+      let l = mine.get(owner.stop);
+      if (!l) mine.set(owner.stop, (l = []));
+      l.push({ feed, stop });
+    }
+  return out;
+}
+
 const placeOfCache = new WeakMap<BusHub[], PlaceOf>();
 /**
  * Which place a stop counts as for combined routes (packages/transit-core/DESIGN.md#combined-routes):
@@ -960,35 +1035,12 @@ function railServices(pp: PreparedPlan): Set<string> {
     const starts = patternStarts(pp.plan);
     s = new Set(
       pp.plan.patterns
-        .filter((p) => pp.routes.get(p.route)?.kind === "skytrain")
+        .filter((p) => pp.routes.get(p.route)?.kind === "track")
         .flatMap((p) => Object.keys(starts[p.id]!)),
     );
     railServiceCache.set(pp.plan, s);
   }
   return s;
-}
-
-/**
- * A feed's manifest, revalidated rather than taken from the browser's cache: it names the build
- * every other file's URL is for.
- */
-/** A feed's manifest and, while a scenario is shown, its scenario's (`PlanStore.manifests`). */
-export interface FeedManifests {
-  manifest: FeedManifest;
-  scenario?: ScenarioManifest | undefined;
-}
-
-/** The manifest a feed's plans come from: its scenario's, while one is shown, else its own. */
-export function playedManifest(m: FeedManifests): FeedManifest {
-  const sm = m.scenario;
-  return sm ?
-      {
-        schema: 1,
-        generatedAt: sm.builtAt,
-        coverage: m.manifest.coverage,
-        feeds: sm.feeds,
-      }
-    : m.manifest;
 }
 
 /**
@@ -1007,6 +1059,10 @@ export function manifestInstants(
   ];
 }
 
+/**
+ * A feed's manifest, revalidated rather than taken from the browser's cache: it names the build
+ * every other file's URL is for.
+ */
 function fetchManifest(base: string, feed: string): Promise<Response> {
   return fetch(`${base}${feedDataPath(feed, undefined, "manifest.json")}`, {
     cache: "no-cache",

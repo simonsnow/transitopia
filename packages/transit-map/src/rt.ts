@@ -2,7 +2,7 @@
 // endpoint (acceptLive, polled by live.ts); at other times it loads recorded hours from /rt/history.
 // It also tracks recorder coverage, which decides per instant whether buses are shown from RT data
 // (observed/interpolated) or schedule (estimated), and loads TransLink's service changes (cancelled
-// trips, skipped stops, detours) for the days shown: while live, the version the live endpoint
+// trips, skipped stops, detours, train alerts) for the days shown: while live, the version the live endpoint
 // points to; otherwise the current file, refreshed for recent days.
 
 import {
@@ -48,6 +48,7 @@ import {
   changesView,
   type ChangesView,
   type RtDayChanges,
+  type RtRouteAlert,
 } from "@transitopia/transit-core/rt/changes.ts";
 import {
   addDays,
@@ -214,7 +215,7 @@ export class RtClient {
     this.api = rt ? urls.api : undefined;
     this.feedApi = urls.feed;
     this.config = config;
-    this.cadence = rt ? cadence(rt) : NO_REALTIME;
+    this.cadence = rt ? cadence(rt, this.tz) : NO_REALTIME;
     this.prediction = config.rt.prediction;
     this.available = this.api !== undefined;
     if (!this.available)
@@ -246,7 +247,14 @@ export class RtClient {
       this.prefetchRequested = false;
     }
     const nearNow = Math.abs(t - Date.now()) < LIVE_WINDOW_MS;
-    if (!nearNow || t < Date.now() - this.cadence.maxInterpolateLimitS * 1000)
+    // The live buffer serves times from its first snapshot on (vehiclesAt), which is only when the
+    // page opened: a time just before that, linked to or paused on, needs its recorded hour too.
+    const liveStart = this.live[0]?.fetchedAt;
+    if (
+      !nearNow
+      || t < Date.now() - this.cadence.maxInterpolateLimitS * 1000
+      || (liveStart !== undefined && t < liveStart)
+    )
       this.ensureHours(t);
     if (this.available) this.ensureChanges(t, nearNow);
   }
@@ -327,6 +335,9 @@ export class RtClient {
         timezone: this.tz,
         changes: this.changesView(),
         detourNearM: this.config.rt.detourNearM,
+        stopZoneM: this.prediction.stopZoneM,
+        frozenGps: this.config.rt.frozenGps,
+        maxJumpLineM: this.config.rt.maxJumpLineM,
         ...(predictor ?
           { prediction: { cfg: this.prediction, predictor } }
         : {}),
@@ -365,10 +376,8 @@ export class RtClient {
       : undefined;
     const snapshots = fromLive ? this.live : recorded;
     if (!snapshots) return undefined;
-    const delays = this.timelineFor(snapshots, fromLive, pp).tripDelays(
-      t,
-      skip,
-    );
+    const timeline = this.timelineFor(snapshots, fromLive, pp);
+    const delays = timeline.tripDelays(t, skip);
     if (
       this.carryMemo?.delays !== delays
       || this.carryMemo.pp !== pp
@@ -383,6 +392,8 @@ export class RtClient {
           delays,
           this.config.rt.carry,
           this.changesView().cancelled,
+          // Recorded: a trip no fix reports didn't run (live: it may yet).
+          fromLive ? undefined : (id) => timeline.reports(id),
         ),
       };
     }
@@ -406,6 +417,12 @@ export class RtClient {
         this.cancelledMemo.delete(this.cancelledMemo.keys().next().value!);
     }
     return m.corr;
+  }
+
+  /** Alerts about any of these routes that apply at t, from the loaded days. */
+  alertsAt(routeKeys: ReadonlySet<string>, t: number): RtRouteAlert[] {
+    if (!routeKeys.size) return [];
+    return this.changesView().alerts(routeKeys, t);
   }
 
   /** Lookups over every loaded day's service changes. */
@@ -483,10 +500,8 @@ export class RtClient {
    */
   predictorFor(pp: PreparedPlan): Predictor {
     const version = pp.plan.feedVersion;
-    // Scenario plans ("<version>~<name>") share the base feed's profile.
-    const base = version.split("~")[0]!;
-    let bands = this.profiles.get(base);
-    if (!bands) this.profiles.set(base, (bands = []));
+    let bands = this.profiles.get(version);
+    if (!bands) this.profiles.set(version, (bands = []));
     for (const t of [this.clockT, this.clockT + PROFILE_PREFETCH_MS]) {
       const band = bandOf(
         this.prediction.bandStartHours,
@@ -494,7 +509,7 @@ export class RtClient {
       );
       if (!bands[band]) {
         bands[band] = "loading";
-        void this.loadBand(pp.plan.feed, base, band, bands);
+        void this.loadBand(pp.plan.feed, version, band, bands);
       }
     }
     let p = this.predictors.get(version);
@@ -596,9 +611,9 @@ export class RtClient {
 
   // --- recorded history ---
 
-  // Hour files are named in the recorder's time zone (apps/server/src/rt/recorder.ts), whatever the feed's.
+  // Hour files are named in the feed's time zone (apps/server/src/rt/recorder.ts → hourKey).
   private hourId(t: number): { id: string; date: string; hour: string } {
-    const w = toWallTime(t);
+    const w = toWallTime(t, this.tz);
     const date = `${w.year}-${String(w.month).padStart(2, "0")}-${String(w.day).padStart(2, "0")}`;
     const hour = String(w.hour).padStart(2, "0");
     return { id: `${date}T${hour}`, date, hour };
@@ -606,8 +621,8 @@ export class RtClient {
 
   /** Epoch ms of the end of the hour containing t. */
   private hourEnd(t: number): number {
-    const w = toWallTime(t);
-    return fromWallTime({ ...w, minute: 0, second: 0 }) + 3600_000;
+    const w = toWallTime(t, this.tz);
+    return fromWallTime({ ...w, minute: 0, second: 0 }, this.tz) + 3600_000;
   }
 
   /**

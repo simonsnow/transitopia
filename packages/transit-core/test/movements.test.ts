@@ -114,7 +114,6 @@ const ops: OperationsConfig = {
     maxTurnbackM: 4000,
     unloadS: 20,
     reversalS: 30,
-    blockBonusS: 600,
   },
   yard: {
     maxDeadheadM: 10_000,
@@ -137,7 +136,7 @@ const plan: ServicePlan = {
     {
       key: "expo",
       label: "Expo",
-      kind: "skytrain",
+      kind: "track",
       mode: "skytrain",
       brand: true,
       color: "#0033a0",
@@ -312,7 +311,6 @@ describe("corrections (observations → dispatcher → playback)", () => {
     minHoldS: 40,
     maxWaitS: 900,
     crossingBufferS: 30,
-    singleTrackHeadwayS: 720,
     revenueFirst: true,
   };
   const dopts = {
@@ -324,7 +322,9 @@ describe("corrections (observations → dispatcher → playback)", () => {
   const base = dispatch(file, pp, g, dopts);
   const date = serviceDate("20260928");
   const iso = (sec: number) =>
-    new Date(serviceDayStart(date) + sec * 1000).toISOString();
+    new Date(
+      serviceDayStart(date, "America/Vancouver") + sec * 1000,
+    ).toISOString();
   const x = (v: { lon: number }) => (v.lon - pt(0)[0]) * M_PER_DEG_LON;
   const pbOf = (f: MovementsFile) =>
     new TrainPlayback(f, pp, g, kin, {

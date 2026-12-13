@@ -1,17 +1,16 @@
-// Corrections in the database, as files (docs/DESIGN.md#corrections-and-previews), e.g. for tests and
-// reproducible bug reports. /admin is where they're reviewed; this is for moving them around.
+// Corrections in the database, as files (docs/DESIGN.md#corrections), e.g. for tests and
+// reproducible bug reports. /admin is where they're edited; this is for moving them around.
 //
-//   npm run corrections -- export <dir>          # confirmed ones → <dir>, laid out like config/ (below)
+//   npm run corrections -- export <dir>          # the database's → <dir>, laid out like config/ (below)
 //   npm run corrections -- import [<dir>]        # files → database (default: config/); existing ids are kept
-//   npm run corrections -- pull [<api>] [<dir>]  # a server's confirmed ones (admin token in ADMIN_TOKEN) → <dir>
+//   npm run corrections -- pull [<api>] [<dir>]  # a server's (admin token in ADMIN_TOKEN) → <dir>
 //
-// They're the rail network's (railNetwork): its feed's observations in <dir>/feeds/<feed>/observations/
-// and its disruptions in <dir>/networks/<network>/disruptions/ (correctionPaths). export and import
-// use DATABASE_URL, else the local database (npm run db:up).
+// They're the rail networks' (railNetworks): each one's feed's observations in
+// <dir>/feeds/<feed>/observations/ (correctionPaths). export and import use DATABASE_URL, else the local database (npm run db:up).
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { correctionPaths, railNetwork } from "@transitopia/data/paths.ts";
+import { correctionPaths, railNetworks } from "@transitopia/data/paths.ts";
 import { createDb, databaseUrl } from "@transitopia/db/connect.ts";
 import { migrate } from "@transitopia/db/migrate.ts";
 import { CorrectionsRepo } from "../corrections.ts";
@@ -35,36 +34,38 @@ if (cmd === "pull") {
       `${api}/admin/api/export: HTTP ${res.status} (set ADMIN_TOKEN)`,
     );
   const body = (await res.json()) as {
-    observations: Record<string, unknown>;
-    disruptions: Record<string, unknown>;
+    observations: Record<string, Record<string, unknown>>;
   };
-  const paths = correctionPaths(await railNetwork(), dir);
-  for (const kind of ["observations", "disruptions"] as const) {
-    await mkdir(paths[kind], { recursive: true });
-    for (const [id, file] of Object.entries(body[kind]))
+  const nets = await railNetworks();
+  let n = 0;
+  for (const [feed, sets] of Object.entries(body.observations)) {
+    const net = nets.find((x) => x.feed === feed);
+    if (!net) {
+      console.warn(`skipping feed ${feed}: no rail network runs it here`);
+      continue;
+    }
+    const { observations } = correctionPaths(net, dir);
+    await mkdir(observations, { recursive: true });
+    for (const [id, file] of Object.entries(sets)) {
       await writeFile(
-        join(paths[kind], `${id}.json`),
+        join(observations, `${id}.json`),
         JSON.stringify(file, null, 2) + "\n",
       );
+      n++;
+    }
   }
-  console.log(
-    `${Object.keys(body.observations).length} observation sets and ${Object.keys(body.disruptions).length} disruptions → ${dir}`,
-  );
+  console.log(`${n} observation sets → ${dir}`);
 } else if (cmd === "export" || cmd === "import") {
   const { db, pool } = createDb(databaseUrl());
   await migrate(pool);
-  const repo = new CorrectionsRepo(db, await railNetwork());
+  const repo = new CorrectionsRepo(db, await railNetworks());
   if (cmd === "export") {
     if (!a) usage();
     const n = await repo.exportFiles(a!);
-    console.log(
-      `${n.observationSets} observation sets and ${n.disruptions} disruptions → ${a}`,
-    );
+    console.log(`${n.observationSets} observation sets → ${a}`);
   } else {
     const n = await repo.importFiles(a);
-    console.log(
-      `imported ${n.observationSets} observation sets and ${n.disruptions} disruptions`,
-    );
+    console.log(`imported ${n.observationSets} observation sets`);
   }
   await db.destroy();
 } else usage();

@@ -10,12 +10,16 @@ import { realtimeOf } from "@transitopia/shared/datasets.ts";
 import {
   addDays,
   serviceDayStart,
+  tzOffsetMs,
   type ServiceDate,
 } from "@transitopia/transit-core/time.ts";
 import type {
   Bounds,
+  FeedManifest,
   PlanRoute,
+  ServicePlan,
 } from "@transitopia/transit-core/plan/types.ts";
+import type { PlacesFile } from "@transitopia/shared/features.ts";
 import {
   firstBoarding,
   placeName,
@@ -42,9 +46,11 @@ import {
   displayServiceDate,
   hubsOf,
   placesOf,
+  sharedStopCopies,
+  sharedStopOwners,
+  stopFeatures,
+  tickRoutes,
   manifestInstants,
-  playedManifest,
-  type FeedManifests,
 } from "./plans.ts";
 import {
   PLACE_LAYERS,
@@ -58,11 +64,18 @@ import {
   setSelectedPlace,
 } from "./layers/static.ts";
 import { applyBrandColors } from "./overview.ts";
-import { VehicleLayer } from "./layers/vehicles.ts";
+import { VEHICLES_LAYER, VehicleLayer } from "./layers/vehicles.ts";
 import { metresPerPixel } from "./layers/vehicle-geometry.ts";
-import { nowWindowStart, type Focus } from "./layers/bus-frequency.ts";
+import {
+  mergeStopStyles,
+  nowWindowStart,
+  type Focus,
+  type StopStyle,
+} from "./layers/bus-frequency.ts";
 import { PICKABLE_TRACK_LAYERS } from "./layers/tracks.ts";
-import { firstFeedLayer } from "./layers/order.ts";
+import { isStreetOrLabelLayer } from "@transitopia/map-style/basemap.ts";
+import { applyLineVisibility, firstFeedLayer } from "./layers/order.ts";
+import { TraceLayer } from "./layers/trace.ts";
 import {
   brandedRoutes,
   PLAN_TILE_LAYERS,
@@ -76,6 +89,7 @@ import {
   type SelectContext,
 } from "./select.ts";
 import type { RtMode } from "./rt.ts";
+import type { ServiceAlert } from "./alerts.ts";
 import { LivePoller } from "./live.ts";
 import {
   sectionOf,
@@ -84,7 +98,9 @@ import {
 import {
   placeChoice,
   placeLocation,
+  placeMarker,
   placeSnapshot,
+  stopCard,
   type ForeignBays,
   type PickChoice,
   type PickMenu,
@@ -118,8 +134,6 @@ export interface TransitEngineOptions {
   /** URL prefix of the RT service (…/feeds/<id>/live), ending in "/"; omit for schedules only. */
   apiBase?: string | undefined;
   theme: Theme;
-  /** Build a scenario's plans instead of the real network (?scenario=<name>). */
-  scenario?: string | undefined;
   /** Segment ids and platform markers on the tracks (?debug=1). */
   debug?: boolean | undefined;
   /** Initial time, rate and selection; defaults to the current URL. */
@@ -144,17 +158,25 @@ export interface SelectedVehicle {
   /** Undefined when the vehicle isn't in service at the shown time. */
   vehicle: VehicleState | undefined;
   route: PlanRoute | undefined;
+  /** The card of the stop it's at or heading for (its station's for a platform), if known. */
+  stop: Place | undefined;
   /**
-   * Its trip as a rider would name it: when and where it starts, and the trip id as its agency's
-   * riders see it (packages/transit-core/src/plan/display.ts). Undefined when the trip isn't in the plan.
+   * Its trip as a rider would name it: when and where it starts (and that place's card), and the
+   * trip id as its agency's riders see it (packages/transit-core/src/plan/display.ts). Undefined
+   * when the trip isn't in the plan.
    */
-  trip: { start: number; from: string; shortId: string } | undefined;
+  trip:
+    | { start: number; from: string; fromPlace: Place; shortId: string }
+    | undefined;
+  /** Who runs it ("TransLink", "BC Transit"): its timetable's agency, where the plan names one. */
+  operator: string | undefined;
   /** Registry ids of the data behind it (@transitopia/shared/datasets.ts), for its card's credits. */
   datasets: string[];
 }
 
 export type { Place };
 export type { Departure };
+export type { ServiceAlert };
 export type {
   PickChoice,
   PickMenu,
@@ -173,9 +195,19 @@ export type { Frequency };
 export interface TransitSnapshot {
   /** Shown instant, epoch ms (updated a few times a second while playing). */
   t: number;
-  /** The time zone times are shown in (the first feed's, TransitEngineOptions.feeds). */
+  /**
+   * The time zone the time bar shows: its feed's (`clockFeed`, packages/transit-map/README.md#time-zones),
+   * the open card's feed, else the feed at the map's centre.
+   */
   timezone: string;
-  /** Displayed service date (YYYYMMDD) and its description ("Weekday", "Sunday/holiday", …). */
+  /** When the time bar's zone last changed to another UTC offset (Date.now()), to flash its label. */
+  zoneChangedAt: number | undefined;
+  /** Feeds with stops in view are in zones with different UTC offsets at t. */
+  mixedZones: boolean;
+  /**
+   * Displayed service date (YYYYMMDD) and its description ("Weekday", "Sunday/holiday", …), the
+   * time bar's feed's.
+   */
   serviceDate: ServiceDate;
   serviceLabel: string;
   playing: boolean;
@@ -188,10 +220,11 @@ export interface TransitSnapshot {
   /** Where real bus positions exist within the slider span, epoch ms. */
   coverage: [number, number][];
   rt: { mode: RtMode; label: string; title: string };
-  /** Service changes in effect at the shown time. */
-  notices: string[];
-  /** Service dates shown with a preview dispatch (unconfirmed corrections; ?preview=). */
-  preview: string[];
+  /**
+   * Train line alerts changing how a line in view runs at the shown time
+   * (packages/transit-core/DESIGN.md#train-alerts), for the time bar.
+   */
+  alerts: ServiceAlert[];
   /** Every feed's routes. */
   routes: PlanRoute[];
   /** Each route's groups (the layers panel's switches, `routeGroups`), by `routeId`. */
@@ -202,10 +235,14 @@ export interface TransitSnapshot {
   hidden: ReadonlySet<string>;
   /** Routes with their own colour are drawn in it; otherwise every route is coloured by frequency. */
   showBrandColors: boolean;
-  /** Station and bus stop markers and labels are drawn. */
+  /** Station and bus stop markers and labels are drawn, when route lines are (`routeLines` "on"). */
   showStops: boolean;
-  /** Only vehicles with real positions are drawn (estimates hidden). */
-  liveOnly: boolean;
+  /** The basemap's streets and labels are drawn, when route lines aren't (`routeLines` not "on"). */
+  showStreets: boolean;
+  /** Which vehicles are drawn: none, only those with real positions, or every one (estimates too). */
+  vehicles: VehicleChoice;
+  /** Route lines drawn, hidden, or hidden with the trails vehicles leave drawn instead. */
+  routeLines: RouteLinesChoice;
   /** A shown plan draws bus corridors (packages/transit-map/README.md#bus-corridors). */
   corridors: boolean;
   /**
@@ -228,7 +265,6 @@ export interface TransitSnapshot {
   pick: PickMenu | undefined;
   /** Registry ids (@transitopia/shared/datasets.ts) of the data drawn right now. */
   datasets: string[];
-  scenario: { name: string; description: string } | undefined;
   /**
    * A `?select=` key no feed loaded has (a feature elsewhere, or one only the resolver knows): the
    * host can look it up (GET /features/<key>) and move the map there; the engine selects it once a
@@ -239,10 +275,21 @@ export interface TransitSnapshot {
   inCoverage: boolean;
 }
 
+/** The layers panel's Vehicles: which are drawn (the selected vehicle always is). */
+export type VehicleChoice = "none" | "live" | "all";
+const VEHICLE_CHOICES: readonly VehicleChoice[] = ["none", "live", "all"];
+
+/**
+ * The layers panel's Route lines: drawn, hidden, or hidden while the vehicles in view leave trails
+ * (`TraceLayer`).
+ */
+export type RouteLinesChoice = "off" | "trace" | "on";
+const ROUTE_LINES_CHOICES: readonly RouteLinesChoice[] = ["off", "trace", "on"];
+
 /** A feed the engine may show (TransitEngineOptions.feeds), loaded while it's in view. */
 interface FeedEntry {
   config: FeedConfig;
-  manifests: FeedManifests;
+  manifest: FeedManifest;
   /** Where it runs (FeedManifest.coverage). */
   coverage: Bounds | null;
   /** Its slot while loaded. */
@@ -344,7 +391,7 @@ const ROUTE_LAYERS = [
   "corridors-overview-idle",
   "routes-shape",
   "routes-shape-inactive",
-  "routes-skytrain",
+  "routes-track",
   ...PICKABLE_TRACK_LAYERS,
 ];
 /**
@@ -380,8 +427,6 @@ export class TransitEngine {
   private lastFeedCheck = 0;
   private readonly map: MlMap;
   private readonly urls: { dataBase: string; apiBase: string | undefined };
-  /** Shown instead of the real network (?scenario=). */
-  private readonly scenario: boolean;
   /** Called once when the published data was rebuilt (TransitEngineOptions.onRebuilt). */
   private readonly onRebuilt: (() => void) | undefined;
   private rebuilt = false;
@@ -394,9 +439,17 @@ export class TransitEngine {
     { poll: LivePoller; versions: LiveDispatchVersions | undefined }
   >();
   private readonly vehicles: VehicleLayer;
+  /** The trails vehicles leave while Route lines is "trace". */
+  private readonly trace: TraceLayer;
   private readonly debug: boolean;
-  /** The time zone the clock's times and dates are shown in: the first feed's. */
-  private readonly tz: string;
+  /** The feed whose zone the time bar shows (`pickClockFeed`). */
+  private clockFeed: string;
+  /** When the time bar's zone last changed to another UTC offset (Date.now()). */
+  private zoneChangedAt: number | undefined;
+  /** The loaded feeds with stops in view (`pickPrimary`). */
+  private feedsInView: readonly string[] = [];
+  /** A slider drag is under way: the time bar's zone doesn't change until it ends. */
+  private scrubbing = false;
   private theme: Theme;
   private hiddenGroups: Set<RouteGroup>;
   /** Every feed's routes whose every group is hidden (`routeId`s, from each slot's `hidden`). */
@@ -410,7 +463,11 @@ export class TransitEngine {
     | undefined;
   private showBrandColors: boolean;
   private showStops: boolean;
-  private liveOnly: boolean;
+  private showStreets: boolean;
+  /** Basemap layers the engine hid (streets and labels), to show again. */
+  private hiddenBasemap: string[] = [];
+  private vehicleChoice: VehicleChoice;
+  private routeLines: RouteLinesChoice;
   private busFrequency: FrequencyWindow;
   /** The selected vehicle: its feed and id. */
   private selected: { feed: string; id: string } | undefined;
@@ -420,6 +477,8 @@ export class TransitEngine {
   private pick: PickMenu | undefined;
   /** When something was selected: bring it into view once its card is up (performance.now()). */
   private revealAt: number | undefined;
+  /** A vehicle the URL selected: bring it into view once it's found (its feed may be loaded only for it). */
+  private revealSelected = false;
   /** The time bus frequencies are shown for (FREQUENCY_INTERVAL_MS), and when it was set (performance.now()). */
   private frequencyAt: { t: number; at: number } | undefined;
   private following = false;
@@ -435,12 +494,23 @@ export class TransitEngine {
   private visible = true;
   /** Layers hidden by `setVisible(false)`, to show again. */
   private hiddenLayers: string[] = [];
-  /** Dispatch versions to preview (?preview=), for each rail feed as it loads. */
-  private preview: Record<string, string> | undefined;
   /** A `?select=` key waiting for the plans and their places files (and while elsewhere, for a feed that has it). */
   private pendingSelect: string | undefined;
   /** A `?select=` key no feed shown has (TransitSnapshot.elsewhere). */
   private elsewhere: string | undefined;
+  /** What `syncSharedStops` last worked out, and from which plans and places files. */
+  private sharedFor:
+    | {
+        plans: ServicePlan[];
+        places: (PlacesFile | undefined)[];
+        owners: ReturnType<typeof sharedStopOwners>;
+        copies: ReturnType<typeof sharedStopCopies>;
+      }
+    | undefined;
+  /** The shared stops and hidden routes each feed's shared stops (`kept`) were last worked out for. */
+  private keptFor: { shared: unknown; hidden: unknown } | undefined;
+  /** The shared stops the stop ticks' merged frequency tiers were last written for. */
+  private stopsMergedFor: unknown;
   /** False from a style swap until 'style.load': our layers are gone until then. */
   private styleReady = true;
   /** Every feed's vehicles at the time last computed. */
@@ -487,11 +557,10 @@ export class TransitEngine {
     if (!opts.feeds.length) throw new Error("The engine shows no feeds");
     const loaded = await Promise.all(
       opts.feeds.map((config) =>
-        PlanStore.manifests(opts.dataBase, config, opts.scenario).then(
+        PlanStore.manifest(opts.dataBase, config).then(
           (m) => ({ config, m }),
           (e: unknown) => {
-            // A scenario that isn't built fails the engine; another feed's missing data only leaves it out.
-            if (opts.scenario && config.rail) throw e;
+            // A feed's missing data only leaves it out.
             console.error(e);
             return undefined;
           },
@@ -505,8 +574,8 @@ export class TransitEngine {
       map,
       feeds.map(({ config, m }) => ({
         config,
-        manifests: m,
-        coverage: m.manifest.coverage,
+        manifest: m,
+        coverage: m.coverage,
         slot: undefined,
         unsubscribe: undefined,
         leftAt: undefined,
@@ -523,9 +592,9 @@ export class TransitEngine {
     this.map = map;
     this.feeds = feeds;
     this.urls = { dataBase: opts.dataBase, apiBase: opts.apiBase };
-    this.scenario = opts.scenario !== undefined;
     this.onRebuilt = opts.onRebuilt;
-    this.tz = opts.feeds[0]!.feed.timezone;
+    // The feed at the map's centre, until the view or a card says otherwise (pickClockFeed).
+    this.clockFeed = this.centreFeed() ?? opts.feeds[0]!.feed.id;
     this.theme = opts.theme;
     this.debug = opts.debug ?? false;
     const range = this.range();
@@ -534,9 +603,9 @@ export class TransitEngine {
         'The timetable manifest lists no feeds. Run "npm run data".',
       );
 
-    const url = opts.initial ?? readUrl(this.tz);
-    this.preview = url.preview;
-    this.clock = new Clock(url.t ?? Date.now());
+    const url = opts.initial ?? readUrl();
+    // Without a time in the URL: live.
+    this.clock = new Clock(url.t);
     this.clock.setBounds(range[0], range[1]);
     if (url.t === undefined && (Date.now() < range[0] || Date.now() > range[1]))
       this.clock.seek(range[0] + 8 * 3600_000);
@@ -545,6 +614,7 @@ export class TransitEngine {
     // A vehicle is selected at once; a place once its plan (and places file) is in.
     this.selected = url.select ? this.vehicleOf(url.select) : undefined;
     if (this.selected === undefined) this.pendingSelect = url.select;
+    this.revealSelected = this.selected !== undefined;
     this.hiddenGroups = new Set(
       loadPref<string[]>("hiddenGroups", []).filter((g): g is RouteGroup =>
         ROUTE_GROUPS.includes(g as RouteGroup),
@@ -552,18 +622,25 @@ export class TransitEngine {
     );
     this.showBrandColors = loadPref("showBrandColors", true);
     this.showStops = loadPref("showStops", true);
-    this.liveOnly = loadPref("liveOnly", false);
+    this.showStreets = loadPref("showStreets", true);
+    this.vehicleChoice = oneOf(VEHICLE_CHOICES, loadPref("vehicles", "all"));
+    this.routeLines = oneOf(ROUTE_LINES_CHOICES, loadPref("routeLines", "on"));
     this.busFrequency =
       loadPref<string>("busFrequency", "day") === "now" ? "now" : "day";
 
     // Vehicles are sized for the first feed's kinematics, and recomputed for the fastest of any.
     this.vehicles = new VehicleLayer(map, opts.feeds[0]!.kinematics.sizing);
     this.vehicles.selected = this.selected;
+    this.vehicles.byMode = this.routeLines !== "on";
+    this.trace = new TraceLayer(map);
     this.snapshot = this.buildSnapshot(this.clock.now());
 
     const onStyleLoad = () => {
       this.styleReady = true;
       for (const slot of this.slots) slot.ferryPair = undefined;
+      // A new style has every basemap layer shown.
+      this.hiddenBasemap = [];
+      this.syncBasemap();
       this.syncStatic(true);
     };
     // A new style (theme switch) replaces our sources and layers: wait for it to load. Only a new
@@ -675,6 +752,17 @@ export class TransitEngine {
       }),
     );
 
+    // Back from a hidden tab or a sleep: live data now, not when the held-back timers fire (#181).
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      for (const slot of this.slots) slot.live.pollNow();
+      for (const d of this.dispatchPolls.values()) d.poll.pollNow();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    this.cleanups.push(() =>
+      document.removeEventListener("visibilitychange", onVisible),
+    );
+
     this.syncFeeds();
     this.raf = requestAnimationFrame(this.frame);
     this.resolveSelection();
@@ -693,13 +781,16 @@ export class TransitEngine {
     this.clock.setRate(rate);
   }
 
+  // A jump in time starts the trails again.
   goLive(): void {
     this.clock.goLive();
+    this.trace.clear();
   }
 
   /** Seek to t: scrubbing, so the day's recorded buses start loading. */
   seek(t: number): void {
     this.clock.seek(t);
+    this.trace.clear();
     for (const slot of this.slots) slot.rt.prefetchDay();
   }
 
@@ -710,6 +801,14 @@ export class TransitEngine {
     const t = this.clock.now();
     const sec = (t - this.dayStart(this.displayDate(t))) / 1000;
     this.clock.seek(this.dayStart(date) + sec * 1000);
+    this.trace.clear();
+  }
+
+  /** A slider drag starts or ends: the time bar's zone holds still during one. */
+  setScrubbing(on: boolean): void {
+    if (on === this.scrubbing) return;
+    this.scrubbing = on;
+    if (!on) this.pickClockFeed();
   }
 
   /** Seconds since the start of the displayed service day (the slider's value). */
@@ -787,10 +886,57 @@ export class TransitEngine {
   setStopsShown(shown: boolean): void {
     this.showStops = shown;
     savePref("showStops", shown);
-    if (this.styleReady)
-      for (const slot of this.slots)
-        applyStopsVisibility(this.map, slot.ids, shown);
+    this.syncStops();
     this.publish();
+  }
+
+  /** Stations and stops are drawn only with the route lines, and then as the viewer chose. */
+  private stopsShown(): boolean {
+    return this.showStops && this.routeLines === "on";
+  }
+
+  private syncStops(): void {
+    if (!this.styleReady) return;
+    for (const slot of this.slots)
+      applyStopsVisibility(this.map, slot.ids, this.stopsShown());
+  }
+
+  /** Show or hide the basemap's streets and labels (while route lines are off or traced). */
+  setStreetsShown(shown: boolean): void {
+    this.showStreets = shown;
+    savePref("showStreets", shown);
+    this.syncBasemap();
+    this.publish();
+  }
+
+  /**
+   * The basemap's streets and labels are hidden while the engine is shown with route lines off or
+   * traced and the viewer turned them off; otherwise those the engine hid are shown again.
+   */
+  private syncBasemap(): void {
+    const { map } = this;
+    if (!this.styleReady) return;
+    const hide =
+      this.visible
+      && !this.disposed
+      && this.routeLines !== "on"
+      && !this.showStreets;
+    if (!hide) {
+      for (const id of this.hiddenBasemap)
+        if (map.getLayer(id))
+          map.setLayoutProperty(id, "visibility", "visible");
+      this.hiddenBasemap = [];
+      return;
+    }
+    if (this.hiddenBasemap.length) return;
+    for (const layer of map.getStyle()?.layers ?? [])
+      if (
+        isStreetOrLabelLayer(layer)
+        && map.getLayoutProperty(layer.id, "visibility") !== "none"
+      ) {
+        this.hiddenBasemap.push(layer.id);
+        map.setLayoutProperty(layer.id, "visibility", "none");
+      }
   }
 
   /** What bus corridors and stops are coloured by: the hour from the shown time, or the day's average. */
@@ -800,11 +946,53 @@ export class TransitEngine {
     this.publish();
   }
 
-  /** Draw only vehicles with real positions (observed or interpolated), or every vehicle. */
-  setLiveOnly(liveOnly: boolean): void {
-    this.liveOnly = liveOnly;
-    savePref("liveOnly", liveOnly);
+  /** Draw no vehicles, only those with real positions (observed or interpolated), or every one. */
+  setVehicles(choice: VehicleChoice): void {
+    this.vehicleChoice = choice;
+    savePref("vehicles", choice);
+    this.inputsChanged = true;
     this.publish();
+  }
+
+  /**
+   * Draw the route lines, or hide them, or hide them while vehicles in view leave trails (which
+   * start afresh each time Trace is chosen).
+   */
+  setRouteLines(choice: RouteLinesChoice): void {
+    if (choice === this.routeLines) return;
+    this.routeLines = choice;
+    savePref("routeLines", choice);
+    this.trace.clear();
+    // Tiles aren't loaded for hidden layers: the lines in view load again from now on.
+    if (choice === "on") for (const slot of this.slots) slot.linesReady = false;
+    if (this.visible && this.styleReady)
+      for (const slot of this.slots)
+        applyLineVisibility(this.map, slot.ids.layer, choice === "on");
+    this.syncStops();
+    this.syncBasemap();
+    this.vehicles.byMode = choice !== "on";
+    this.attachVehicles();
+    this.inputsChanged = true;
+    this.publish();
+  }
+
+  /** Whether a vehicle the filters leave is drawn as the Vehicles choice says. */
+  private vehicleShown(v: VehicleState): boolean {
+    return (
+      this.vehicleChoice === "all"
+      || (this.vehicleChoice === "live" && v.provenance !== "estimated")
+    );
+  }
+
+  /**
+   * Select what a key names, as `?select=` does: at once where a loaded feed has it, else it's
+   * `elsewhere` until one does. For the host to name the feature the resolver found for a ref no
+   * plan has (`osm-node:<id>` → its stop's ID).
+   */
+  selectKey(key: string): void {
+    this.pendingSelect = key;
+    this.elsewhere = undefined;
+    this.resolveSelection();
   }
 
   /**
@@ -917,13 +1105,17 @@ export class TransitEngine {
     this.place = undefined;
     this.pick = undefined;
     this.pendingSelect = this.elsewhere = undefined;
+    this.revealSelected = false;
     this.syncPlaceHighlight();
+    this.pickClockFeed();
     this.writeUrl();
     this.publish();
   }
 
   private showPlace(place: Place): void {
+    place = this.drawnStop(place);
     this.pendingSelect = this.elsewhere = undefined;
+    this.revealSelected = false;
     this.selected = this.vehicles.selected = undefined;
     this.selectedRoute = undefined;
     this.setFollow(false);
@@ -931,6 +1123,7 @@ export class TransitEngine {
     this.pick = undefined;
     this.revealAt = performance.now() + REVEAL_DELAY_MS;
     this.syncPlaceHighlight();
+    this.pickClockFeed();
     this.writeUrl();
     this.publish();
   }
@@ -954,15 +1147,82 @@ export class TransitEngine {
           if (contains(view, stop.lon, stop.lat)) n++;
       if (!best || n > best.n) best = { feed: slot.feed, n };
     }
-    if (best?.feed === this.primaryFeed) return;
-    this.primaryFeed = best?.feed;
-    this.dirty = true;
+    const inView = this.slots
+      .filter((slot) =>
+        (slot.shown?.plan.stops ?? []).some(
+          (stop) => view && contains(view, stop.lon, stop.lat),
+        ),
+      )
+      .map((slot) => slot.feed);
+    if (inView.join() !== this.feedsInView.join()) {
+      this.feedsInView = inView;
+      this.dirty = true;
+    }
+    if (best?.feed !== this.primaryFeed) {
+      this.primaryFeed = best?.feed;
+      this.dirty = true;
+    }
+    this.pickClockFeed();
+  }
+
+  /** The time zone the clock's times and dates are shown in: the time bar's feed's. */
+  private get tz(): string {
+    return this.zoneOf(this.clockFeed);
+  }
+
+  private zoneOf(feed: string): string {
+    return (this.feeds.find((f) => f.config.feed.id === feed) ?? this.feeds[0]!)
+      .config.feed.timezone;
   }
 
   /**
-   * Load the feeds whose coverage the view (grown by FEED_MARGIN) overlaps, and unload those that
-   * left it FEED_UNLOAD_MS ago, or, past MAX_FEEDS_LOADED, the ones that left it first; never the
-   * selection's feed (packages/transit-map/README.md#feeds). Hidden, the engine only notes whether
+   * The feed whose coverage holds the map's centre (the primary feed among several), else the
+   * primary feed if it has stops in view.
+   */
+  private centreFeed(): string | undefined {
+    const c = this.map.getCenter();
+    const here = this.feeds
+      .filter((f) => f.coverage && contains(f.coverage, c.lng, c.lat))
+      .map((f) => f.config.feed.id);
+    if (this.primaryFeed && here.includes(this.primaryFeed))
+      return this.primaryFeed;
+    if (here.length) return here[0];
+    return this.primaryFeed && this.feedsInView.includes(this.primaryFeed) ?
+        this.primaryFeed
+      : undefined;
+  }
+
+  /**
+   * The time bar's feed (packages/transit-map/README.md#time-zones): the open card's, else the one
+   * at the map's centre. A feed in another zone (a different UTC offset at the shown time, whatever
+   * the zones' names) takes over only once no feed in the current zone has stops in view, and never
+   * during a slider drag. The instant stays: the shown time jumps, never the vehicles.
+   */
+  private pickClockFeed(): void {
+    if (this.scrubbing) return;
+    const t = this.clock.now();
+    const offset = (feed: string) => tzOffsetMs(t, this.zoneOf(feed));
+    const current = offset(this.clockFeed);
+    let next = this.selected?.feed ?? this.place?.feed;
+    if (next === undefined) {
+      const centre = this.centreFeed();
+      if (centre === undefined) return;
+      const keep = this.feedsInView.some((f) => offset(f) === current);
+      if (offset(centre) !== current && keep) return;
+      next = centre;
+    }
+    if (next === this.clockFeed) return;
+    this.clockFeed = next;
+    if (offset(next) !== current) this.zoneChangedAt = Date.now();
+    this.dirty = true;
+    this.writeUrl();
+  }
+
+  /**
+   * Load the feeds whose coverage the view (grown by FEED_MARGIN) overlaps, and the selected
+   * vehicle's wherever it is, and unload those that left it FEED_UNLOAD_MS ago, or, past
+   * MAX_FEEDS_LOADED, the ones that left it first; never the selection's feed
+   * (packages/transit-map/README.md#feeds). Hidden, the engine only notes whether
    * any feed is in view.
    */
   private syncFeeds(): void {
@@ -979,7 +1239,10 @@ export class TransitEngine {
     if (!this.visible) return;
     const now = performance.now();
     for (const f of this.feeds) {
-      if (overlaps(f.coverage, near)) {
+      if (
+        overlaps(f.coverage, near)
+        || f.config.feed.id === this.selected?.feed
+      ) {
         f.leftAt = undefined;
         if (!f.slot) this.loadFeed(f);
       } else if (f.slot) f.leftAt ??= now;
@@ -1002,10 +1265,9 @@ export class TransitEngine {
 
   /** Make a feed's slot, and draw and play it with the others. */
   private loadFeed(f: FeedEntry): void {
-    const slot = new FeedSlot(f.config, f.manifests, this.urls);
+    const slot = new FeedSlot(f.config, f.manifest, this.urls);
     f.slot = slot;
     this.slots = this.feeds.flatMap((x) => (x.slot ? [x.slot] : []));
-    if (this.preview) slot.store.setPreview(this.preview);
     const network = slot.config.rail?.network;
     if (network) {
       const dispatch = this.dispatchPollOf(network, slot);
@@ -1035,9 +1297,10 @@ export class TransitEngine {
       for (const off of offs) off();
     };
     slot.loadTracks(() => {
-      if (!this.disposed && f.slot === slot) this.syncStatic(true);
+      if (!this.disposed && f.slot === slot) this.syncStatic(slot);
     });
-    this.syncStatic(true);
+    // Only the new feed: forcing the others would clear their corridors' state (a flash).
+    this.syncStatic(slot);
     this.mergeHidden();
     this.invalidate();
     this.dirty = true;
@@ -1058,6 +1321,8 @@ export class TransitEngine {
     this.lastVehicles = this.lastVehicles.filter((v) => v.feed !== slot.feed);
     this.computed.delete(slot.feed);
     this.mergeHidden();
+    // Stops it drew for other feeds are theirs to draw again.
+    this.syncSharedStops();
     this.pickPrimary();
     this.invalidate();
     this.dirty = true;
@@ -1118,10 +1383,7 @@ export class TransitEngine {
   /** Instants any feed has timetables for, from the first feed's first day to the last one's end. */
   private range(): [number, number] | undefined {
     const ranges = this.feeds.flatMap((f) => {
-      const r = manifestInstants(
-        playedManifest(f.manifests),
-        f.config.feed.timezone,
-      );
+      const r = manifestInstants(f.manifest, f.config.feed.timezone);
       return r ? [r] : [];
     });
     if (!ranges.length) return undefined;
@@ -1257,11 +1519,17 @@ export class TransitEngine {
       if (placeIds.has(id)) found.delete(k);
       placeIds.add(id);
     }
+    const stopIds = new Set<string>();
     for (const [k, place] of found) {
       if (place.kind !== "stop") continue;
       const plan = this.slotOf(place.feed)?.shown?.plan;
       const parent = plan && placesOf(plan)?.parents[place.id];
       if (parent !== undefined && placeIds.has(parent)) found.delete(k);
+      // A stop several feeds serve is one card (docs/DESIGN.md#shared-stops): the first feed's.
+      const id = plan && stopFeatures(plan)?.idOf.get(place.id);
+      if (id === undefined) continue;
+      if (stopIds.has(id)) found.delete(k);
+      stopIds.add(id);
     }
     // A station's or exchange's bays are on its card.
     for (const slot of this.slots) {
@@ -1375,14 +1643,20 @@ export class TransitEngine {
       : ELSEWHERE;
   }
 
-  /** Keep the open combined route's SkyTrain pieces marked (FeedSlot.syncRailFocus), and no other feed's. */
+  /**
+   * Keep the open combined route's SkyTrain pieces and shape pieces marked (FeedSlot.syncRailFocus),
+   * and no other feed's.
+   */
   private syncRailFocus(): void {
     const info = this.segmentInfo();
-    for (const slot of this.slots)
+    for (const slot of this.slots) {
+      const mine = this.place?.feed === slot.feed;
       slot.syncRailFocus(
         this.map,
-        this.place?.feed === slot.feed ? info?.rail : undefined,
+        mine ? info?.rail : undefined,
+        mine ? info?.shapes : undefined,
       );
+    }
   }
 
   private syncPlaceHighlight(): void {
@@ -1395,16 +1669,29 @@ export class TransitEngine {
       : info?.segment ? info.onSegment
       : undefined;
     if (!this.styleReady || this.disposed) return;
+    const pp = this.placeSlot()?.shown;
     setSelectedPlace(
       this.map,
-      this.placePoint(),
+      pp && place ? placeMarker(pp, place) : undefined,
       firstFeedLayer(this.map, "stations"),
     );
     setFocus(
       this.map,
-      route !== undefined ? { route }
+      route !== undefined ?
+        {
+          route,
+          stops: this.drawnElsewhere(
+            place!.feed,
+            this.routeStops(place!.feed, place!.id),
+          ),
+        }
       : info?.segment ?
-        { stops: info.stopIds.map((id) => feedKey(place!.feed, id)) }
+        {
+          stops: [
+            ...info.stopIds.map((id) => feedKey(place!.feed, id)),
+            ...this.drawnElsewhere(place!.feed, info.stopIds),
+          ],
+        }
       : undefined,
     );
   }
@@ -1741,6 +2028,8 @@ export class TransitEngine {
       // frame, at another when shown again.
       this.vehicles.update([], this.theme === "dark");
       this.vehicles.detach();
+      this.trace.detach();
+      this.syncBasemap();
       this.hiddenLayers = [];
       const sources = this.sources();
       for (const layer of map.getStyle()?.layers ?? [])
@@ -1757,6 +2046,7 @@ export class TransitEngine {
     for (const id of this.hiddenLayers)
       if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", "visible");
     this.hiddenLayers = [];
+    this.syncBasemap();
     // Feeds that came into view while hidden.
     this.syncFeeds();
     // Its tiles in the new view load from now on (MapLibre loads none for hidden layers).
@@ -1794,6 +2084,8 @@ export class TransitEngine {
     for (const fn of this.cleanups) fn();
     this.stopLive();
     this.vehicles.detach();
+    this.trace.detach();
+    this.syncBasemap();
     removeSources(this.map, this.sources());
     this.listeners.clear();
   }
@@ -1837,17 +2129,12 @@ export class TransitEngine {
     };
   }
 
-  /**
-   * The vehicle a `?select=` key names, if it names one: an `rt` key names its feed; a `run` key
-   * (packages/transit-map/src/select.ts) is a train's, of the first feed on a rail network.
-   */
+  /** The vehicle a `?select=` key names, if it names one of a feed here (select.ts → `vehicleKey`). */
   private vehicleOf(key: string): { feed: string; id: string } | undefined {
     for (const { config } of this.feeds) {
       const feed = config.feed.id;
       const id = vehicleOfKey(key, feed);
-      if (id === undefined) continue;
-      if (!id.startsWith("rt:") && !config.rail) continue;
-      return { feed, id };
+      if (id !== undefined) return { feed, id };
     }
     return undefined;
   }
@@ -1932,12 +2219,19 @@ export class TransitEngine {
     label: RT_BADGE.unavailable[0],
     title: RT_BADGE.unavailable[1],
   };
-  private notices: string[] = [];
+  private alerts: ServiceAlert[] = [];
+  /** What `alerts` shows, to tell when it changes. */
+  private alertsKey = "";
   private datasets: string[] = [];
 
-  /** First and last service dates that can be shown: with a timetable, and at most DATE_AHEAD_DAYS from today. */
+  /**
+   * First and last service dates the time bar's feed can show: with a timetable, and at most
+   * DATE_AHEAD_DAYS from today.
+   */
   private dateRange(): [ServiceDate, ServiceDate] | undefined {
-    const feeds = this.feeds.flatMap((f) => playedManifest(f.manifests).feeds);
+    const feeds =
+      this.feeds.find((f) => f.config.feed.id === this.clockFeed)?.manifest
+        .feeds ?? [];
     if (!feeds.length) return undefined;
     const ahead = addDays(this.displayDate(Date.now()), DATE_AHEAD_DAYS);
     const end = feeds
@@ -1954,13 +2248,20 @@ export class TransitEngine {
         undefined
       : (() => {
           const v = this.selectedVehicle();
+          const pp =
+            v && this.slotOf(v.feed)?.store.planFor(v.serviceDate, Infinity);
           const route =
             v ? this.slotOf(v.feed)?.shown?.routes.get(v.routeKey) : undefined;
           return {
             id: this.selectedId!,
             vehicle: v,
             route,
+            stop:
+              pp && v.stopId && pp.stopById.has(v.stopId) ?
+                stopCard(pp, v.stopId, false)
+              : undefined,
             trip: v && this.tripSummary(v),
+            operator: pp?.plan.agency,
             datasets: this.datasetsOf([
               [route, v !== undefined && v.provenance !== "estimated"],
             ]),
@@ -1968,13 +2269,16 @@ export class TransitEngine {
         })();
     const prev = this.snapshot as TransitSnapshot | undefined;
     const routes = this.slots.flatMap((s) => s.shown?.plan.routes ?? []);
-    const scenario = this.feeds.find((f) => f.manifests.scenario)?.manifests
-      .scenario;
     return {
       t,
       timezone: this.tz,
+      zoneChangedAt: this.zoneChangedAt,
+      mixedZones:
+        new Set(this.feedsInView.map((f) => tzOffsetMs(t, this.zoneOf(f)))).size
+        > 1,
       serviceDate,
-      serviceLabel: this.primary?.describeDate(serviceDate) ?? "…",
+      serviceLabel:
+        this.slotOf(this.clockFeed)?.describeDate(serviceDate) ?? "…",
       playing: this.clock.playing,
       rate: this.clock.rate,
       live: this.clock.isLive(),
@@ -1982,10 +2286,7 @@ export class TransitEngine {
       dateRange: this.dateRange(),
       coverage: this.coverage,
       rt: this.rtState,
-      notices: this.notices,
-      preview: [
-        ...new Set(this.slots.flatMap((s) => s.store.previewDates)),
-      ].sort(),
+      alerts: this.alerts,
       // Stable identities, so React skips re-rendering the legend.
       routes: prev && sameRoutes(prev.routes, routes) ? prev.routes : routes,
       groups: this.groupsOf(),
@@ -1993,9 +2294,12 @@ export class TransitEngine {
       hidden: this.hidden,
       showBrandColors: this.showBrandColors,
       showStops: this.showStops,
-      liveOnly: this.liveOnly,
+      showStreets: this.showStreets,
+      vehicles: this.vehicleChoice,
+      routeLines: this.routeLines,
       corridors: this.slots.some((s) => Boolean(s.shown?.plan.corridorInfo)),
-      linesReady: this.linesReady(),
+      // With the lines hidden there are none to wait for.
+      linesReady: this.routeLines !== "on" || this.linesReady(),
       busFrequency: this.busFrequency,
       busFrequencyHour: (() => {
         const ft = this.frequencyTime();
@@ -2014,10 +2318,6 @@ export class TransitEngine {
         prev && prev.datasets.join() === this.datasets.join() ?
           prev.datasets
         : this.datasets,
-      scenario:
-        scenario ?
-          { name: scenario.name, description: scenario.description }
-        : undefined,
       elsewhere: this.elsewhere,
       inCoverage: this.feeds.some((f) => overlaps(f.coverage, this.view)),
     };
@@ -2038,9 +2338,11 @@ export class TransitEngine {
     const pt = pp?.tripIndex.get(v.tripId);
     if (!slot || !pp || !pt) return undefined;
     const i = firstBoarding(pt.pattern);
+    const from = pt.pattern.stops[i]!;
     return {
       start: slot.dayStart(v.serviceDate) + pt.dep[i]! * 1000,
-      from: placeName(pp.plan, pt.pattern.stops[i]!),
+      from: placeName(pp.plan, from),
+      fromPlace: stopCard(pp, pp.plan.stops[from]!.id, true),
       shortId: shortId(pp.plan.tripIdPattern, v.tripId),
     };
   }
@@ -2059,20 +2361,20 @@ export class TransitEngine {
       pp,
       t,
       vehicles: this.lastVehicles,
-      drawn: (v) =>
-        !this.hiddenRoute(v)
-        && !(this.liveOnly && v.provenance === "estimated"),
+      drawn: (v) => !this.hiddenRoute(v) && this.vehicleShown(v),
       corrections: (d) => slot.correctionsOn(d),
       datasetsOf: (routes) => this.datasetsOf(routes),
       segment: () => this.segmentInfo(),
+      lineAlerts: (routeKey) => slot.lineAlertsAt(routeKey, t),
+      stopAlerts: (stops) => slot.stopAlertsAt(stops, t),
       foreign: this.foreignBays(slot, this.place),
       foreignParent: this.foreignParent(slot, this.place),
     });
   }
 
   /**
-   * A station's or exchange's ID in the registry (docs/DESIGN.md#feature-ids), from its feed's
-   * places file: the same place in every feed.
+   * A station's, exchange's or stop's ID in the registry (docs/DESIGN.md#feature-ids), from its
+   * feed's places file: the same place in every feed.
    */
   private featureIdOf(slot: FeedSlot, place: Place): string | undefined {
     const places = slot.shown && placesOf(slot.shown.plan);
@@ -2080,20 +2382,30 @@ export class TransitEngine {
     if (place.kind === "station") return stationFeatureId(places, place.id);
     if (place.kind === "exchange")
       return places.places[place.id] ? place.id : undefined;
+    if (place.kind === "stop")
+      return stopFeatures(slot.shown!.plan)?.idOf.get(place.id);
     return undefined;
   }
 
   /**
    * Other loaded feeds' stops in a station or exchange: those their places files put in it (the
    * Fraser Valley's 66 at Lougheed Station), whose departures join its card
-   * (packages/transit-map/README.md#feeds).
+   * (packages/transit-map/README.md#feeds). For a stop, the same stop in other feeds
+   * (docs/DESIGN.md#shared-stops) and its twins in its own (docs/DESIGN.md#twin-stops).
    */
   private foreignBays(slot: FeedSlot, place: Place): ForeignBays[] {
     const id = this.featureIdOf(slot, place);
     if (id === undefined) return [];
     return this.slots.flatMap((s) => {
       const pp = s.shown;
-      const stops = s !== slot && pp ? baysOf(pp.plan)?.get(id) : undefined;
+      const stops =
+        !pp ? undefined
+        : place.kind === "stop" ?
+          stopFeatures(pp.plan)
+            ?.stopsOf.get(id)
+            ?.filter((x) => s !== slot || x !== place.id)
+        : s === slot ? undefined
+        : baysOf(pp.plan)?.get(id);
       return stops?.length ?
           [{ pp: pp!, stops, corrections: (d) => s.correctionsOn(d) }]
         : [];
@@ -2158,15 +2470,16 @@ export class TransitEngine {
           : { kind: "exchange", feed: slot.feed, id: now.id }
         : undefined;
     }
-    this.syncStatic(true);
+    this.syncStatic(slot);
   }
 
   /**
    * Static layers follow each feed's plan for the displayed date (FeedSlot.drawStatic); whenever a
    * feed's are redrawn, what's map-wide goes with them: the brand colour switch, the selected
-   * place's ring and the focus, and the vehicles' place beneath the labels.
+   * place's ring and the focus, and the vehicles' place beneath the labels. `force` redraws every
+   * feed's (a new style) or one feed's even if its plan is unchanged.
    */
-  private syncStatic(force = false): void {
+  private syncStatic(force: boolean | FeedSlot = false): void {
     const { map } = this;
     if (!this.visible || !this.styleReady || this.disposed) return;
     const t = this.clock.now();
@@ -2175,9 +2488,10 @@ export class TransitEngine {
       const shown = slot.shown?.plan;
       const r = slot.drawStatic(map, t, {
         theme: this.theme,
-        force,
+        force: force === true || force === slot,
         hiddenGroups: this.hiddenGroups,
-        showStops: this.showStops,
+        showStops: this.stopsShown(),
+        showLines: this.routeLines === "on",
         debug: this.debug,
         vehicles: this.vehicles,
         isDisposed: () => this.disposed,
@@ -2185,36 +2499,158 @@ export class TransitEngine {
       if (slot.shown?.plan !== shown) this.mergeHidden();
       drawn ||= r === true;
     }
+    this.syncSharedStops();
     if (!drawn) return;
     // A plan drawn for the first time: its stops count towards the primary feed.
     this.pickPrimary();
     // A new style (a theme switch) has no global state: set it again.
     applyBrandColors(map, this.showBrandColors);
+    // The basemap as chosen: at start-up too, when the style was loaded before the engine.
+    this.syncBasemap();
     this.syncPlaceHighlight();
     this.attachVehicles();
     // Published with the rest at the end (invalidate).
     this.invalidate();
   }
 
+  /**
+   * A stop several loaded feeds serve is drawn by one of them (`sharedStopOwners`), from every
+   * copy's routes (docs/DESIGN.md#shared-stops): the others' copies are filtered out, the drawn one
+   * shows while any copy's routes are shown (`SharedStops.kept`), lights up for any copy's focused
+   * route (`focusStops`), and takes its frequency tier from them all (`writeStopStyles`). A card open
+   * on another copy moves to the drawn stop, whose name and position it then shows.
+   */
+  private syncSharedStops(): void {
+    const slots = this.slots.filter((s) => s.shown);
+    const plans = slots.map((s) => s.shown!.plan);
+    const same =
+      this.sharedFor
+      && plans.length === this.sharedFor.plans.length
+      && plans.every((p, i) => p === this.sharedFor!.plans[i])
+      && plans.every((p, i) => placesOf(p) === this.sharedFor!.places[i]);
+    if (!same) {
+      const owners = sharedStopOwners(
+        slots.map((s) => ({ feed: s.feed, places: placesOf(s.shown!.plan) })),
+      );
+      this.sharedFor = {
+        plans,
+        places: plans.map((p) => placesOf(p)),
+        owners,
+        copies: sharedStopCopies(owners),
+      };
+    }
+    const shared = this.sharedFor!;
+    if (this.keptFor?.shared === shared && this.keptFor.hidden === this.hidden)
+      return;
+    this.keptFor = { shared, hidden: this.hidden };
+    for (const slot of this.slots) {
+      const kept = new Set<string>();
+      for (const [stop, copies] of shared.copies.get(slot.feed) ?? [])
+        if (copies.some((c) => this.servesShown(c.feed, c.stop)))
+          kept.add(stop);
+      slot.setSharedStops(
+        { hidden: new Set(shared.owners.get(slot.feed)?.keys()), kept },
+        this.styleReady ? this.map : undefined,
+      );
+    }
+    if (same) return;
+    const place = this.place && this.drawnStop(this.place);
+    if (place && place !== this.place) {
+      this.place = place;
+      this.writeUrl();
+      this.publish();
+    }
+    // A focused route's stops another feed draws (focusStops) may have changed.
+    this.syncPlaceHighlight();
+  }
+
+  /** Whether a route that isn't hidden has a tick at a loaded feed's stop. */
+  private servesShown(feed: string, stop: string): boolean {
+    const slot = this.slotOf(feed);
+    const plan = slot?.shown?.plan;
+    return Boolean(
+      plan
+      && tickRoutes(plan)
+        .get(stop)
+        ?.some((r) => !slot.hidden.has(r)),
+    );
+  }
+
+  /**
+   * The stops (`feedKey`s) other feeds or twins draw for a feed's stops (`stops`, stop_ids): those
+   * to light up with a focused route or combined route of that feed (`setFocus`).
+   */
+  private drawnElsewhere(feed: string, stops: Iterable<string>): string[] {
+    const owners = this.sharedFor?.owners.get(feed);
+    if (!owners?.size) return [];
+    const out = new Set<string>();
+    for (const s of stops) {
+      const o = owners.get(s);
+      if (o) out.add(feedKey(o.feed, o.stop));
+    }
+    return [...out];
+  }
+
+  /** A feed's stops (stop_ids) that other feeds or twins draw and a route has a tick at. */
+  private routeStops(feed: string, route: string): string[] {
+    const plan = this.slotOf(feed)?.shown?.plan;
+    const owners = this.sharedFor?.owners.get(feed);
+    if (!plan || !owners?.size) return [];
+    const routes = tickRoutes(plan);
+    return [...owners.keys()].filter((s) => routes.get(s)?.includes(route));
+  }
+
+  /**
+   * Set every feed's stop ticks' frequency tiers (BusFrequencyLayer.writeStops): a stop drawn for
+   * other copies too, the merge of every copy's (`mergeStopStyles`).
+   */
+  private writeStopStyles(): void {
+    for (const slot of this.slots) {
+      const layer = slot.frequencyLayer;
+      if (!layer) continue;
+      let merged: Map<string, StopStyle> | undefined;
+      for (const [stop, copies] of this.sharedFor?.copies.get(slot.feed)
+        ?? []) {
+        const own = layer.stopStyle(stop);
+        if (!own) continue;
+        const others = copies.flatMap((c) => {
+          const style = this.slotOf(c.feed)?.frequencyLayer?.stopStyle(c.stop);
+          return style ? [{ style, sameFeed: c.feed === slot.feed }] : [];
+        });
+        (merged ??= new Map()).set(stop, mergeStopStyles(own, others));
+      }
+      layer.writeStops(this.map, merged);
+    }
+  }
+
+  /** The stop the map draws for a stop place another loaded feed draws (else the place itself). */
+  private drawnStop(place: Place): Place {
+    if (place.kind !== "stop") return place;
+    const owner = this.sharedFor?.owners.get(place.feed)?.get(place.id);
+    return owner ? { kind: "stop", feed: owner.feed, id: owner.stop } : place;
+  }
+
   /** Vehicles go beneath every feed's stop labels, above their focused routes (layers/order.ts). */
   private attachVehicles(): void {
+    if (!this.visible || !this.styleReady) return;
     this.vehicles.attach(firstFeedLayer(this.map, VEHICLES_BEFORE_LAYER));
+    // Trails beneath the vehicles.
+    this.trace.dark = this.theme === "dark";
+    if (this.routeLines === "trace") this.trace.attach(VEHICLES_LAYER);
+    else this.trace.detach();
   }
 
   private frame = (): void => {
     if (this.disposed) return;
     const { clock, map } = this;
     const t = clock.now();
-    // Scenarios are hypothetical: never mix in real bus positions.
-    if (!this.scenario) {
-      for (const slot of this.slots) {
-        slot.rt.update(t, this.sliderRange(t));
-        slot.live.update(t);
-      }
-      for (const [network, d] of this.dispatchPolls)
-        if (this.slots.some((s) => s.config.rail?.network === network))
-          d.poll.update(t);
+    for (const slot of this.slots) {
+      slot.rt.update(t, this.sliderRange(t));
+      slot.live.update(t);
     }
+    for (const [network, d] of this.dispatchPolls)
+      if (this.slots.some((s) => s.config.rail?.network === network))
+        d.poll.update(t);
     // Feeds that left the view are unloaded in time, even while it stays put.
     if (performance.now() - this.lastFeedCheck > FEED_CHECK_MS)
       this.syncFeeds();
@@ -2268,19 +2704,29 @@ export class TransitEngine {
       this.dirty = true; // "Now"'s label
     }
     const ft = this.frequencyTime();
-    if (this.styleReady)
+    if (this.styleReady) {
+      // Stop ticks are written once every feed's tiers are in: a shared stop's merges them.
+      let stops = this.stopsMergedFor !== this.keptFor;
       for (const slot of this.slots) {
         if (!slot.frequencyLayer) continue;
         const date = slot.displayDate(ft);
-        slot.frequencyLayer.update(
-          map,
-          date,
-          (ft - slot.dayStart(date)) / 1000,
-          this.busFrequency,
-          slot.hidden,
-          this.focusOf(slot),
-        );
+        if (
+          slot.frequencyLayer.update(
+            map,
+            date,
+            (ft - slot.dayStart(date)) / 1000,
+            this.busFrequency,
+            slot.hidden,
+            this.focusOf(slot),
+          )
+        )
+          stops = true;
       }
+      if (stops) {
+        this.stopsMergedFor = this.keptFor;
+        this.writeStopStyles();
+      }
+    }
     if (this.styleReady) this.syncRailFocus();
     for (const slot of this.slots)
       if (
@@ -2302,6 +2748,13 @@ export class TransitEngine {
       if (this.styleReady) {
         if (at) this.keepPointInView({ lon: at[0], lat: at[1] });
         else if (v) this.keepPointInView(v);
+      }
+    }
+    if (this.revealSelected && this.styleReady && !map.isMoving()) {
+      const v = this.selectedVehicle();
+      if (v) {
+        this.revealSelected = false;
+        this.keepPointInView(v);
       }
     }
 
@@ -2355,7 +2808,6 @@ export class TransitEngine {
     t: number,
     due?: (feed: string, kind: VehicleKind) => boolean,
   ): void {
-    const { scenario } = this;
     // Hidden routes aren't computed, except the selected vehicle's and the open route card's:
     // hiding a layer hides it from the map, but its cards stay true. Until the selected vehicle
     // has been seen, compute everything to find it.
@@ -2407,7 +2859,6 @@ export class TransitEngine {
           visible,
           selected: (id) => id === own,
           place: place !== undefined,
-          scenario,
           within: area && {
             bounds: area,
             except: new Set(
@@ -2420,7 +2871,7 @@ export class TransitEngine {
         });
         groups[kind] = { out, t, at };
       }
-      slot.syncFerryPair(this.styleReady ? this.map : undefined, t, scenario);
+      slot.syncFerryPair(this.styleReady ? this.map : undefined, t);
       const bus = groups.bus!.out;
       const other = groups.other!.out;
       return {
@@ -2436,10 +2887,15 @@ export class TransitEngine {
       if (v) this.selectedRoute = feedKey(v.feed, v.routeKey);
     }
 
-    const notices =
-      scenario ? [] : this.slots.flatMap((s) => s.store.noticesAt(t));
-    if (notices.join("\n") !== this.notices.join("\n")) {
-      this.notices = notices;
+    const alerts = this.slots.flatMap((s) => s.serviceAlertsAt(t, this.view));
+    const alertsKey = alerts
+      .map((a) =>
+        [a.id, a.start, a.end, a.routes.map(routeId).join()].join("|"),
+      )
+      .join("\n");
+    if (alertsKey !== this.alertsKey) {
+      this.alerts = alerts;
+      this.alertsKey = alertsKey;
       this.dirty = true;
     }
     // The badge says where the primary feed's buses come from.
@@ -2464,19 +2920,30 @@ export class TransitEngine {
       ),
     );
 
-    if (this.styleReady)
-      this.vehicles.update(
-        // The selected vehicle stays, so its card (and follow) still point at something; those
-        // worked out off the area for a card aren't drawn.
-        this.lastVehicles.filter(
-          (v) =>
-            this.isSelected(v)
-            || (!this.hiddenRoute(v)
-              && !(this.liveOnly && v.provenance === "estimated")
-              && (!area || contains(area, v.lon, v.lat))),
-        ),
-        this.theme === "dark",
-      );
+    if (!this.styleReady) return;
+    // Vehicles on routes drawn, and live ones only if so chosen: those in view leave trails, even
+    // while Vehicles is "none".
+    const listed = this.lastVehicles.filter(
+      (v) =>
+        !this.hiddenRoute(v)
+        && !(this.vehicleChoice === "live" && v.provenance === "estimated"),
+    );
+    this.vehicles.update(
+      // The selected vehicle stays, so its card (and follow) still point at something; those
+      // worked out off the area for a card aren't drawn.
+      this.lastVehicles.filter(
+        (v) =>
+          this.isSelected(v)
+          || (this.vehicleShown(v)
+            && !this.hiddenRoute(v)
+            && (!area || contains(area, v.lon, v.lat))),
+      ),
+      this.theme === "dark",
+    );
+    if (this.routeLines === "trace") {
+      const view = viewBounds(this.map);
+      this.trace.record(listed, t, (v) => contains(view, v.lon, v.lat));
+    }
   }
 
   /**
@@ -2596,4 +3063,9 @@ function sameRoutes(a: PlanRoute[], b: PlanRoute[]): boolean {
         && r.label === b[i]!.label,
     )
   );
+}
+
+/** A saved choice, if it's still one of `choices`, else the last (the default). */
+function oneOf<T extends string>(choices: readonly T[], saved: string): T {
+  return choices.includes(saved as T) ? (saved as T) : choices.at(-1)!;
 }

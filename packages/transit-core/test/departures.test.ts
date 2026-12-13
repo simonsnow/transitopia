@@ -135,7 +135,7 @@ const plan: ServicePlan = {
   },
 };
 const pp = preparePlan(plan, kin);
-const day = serviceDayStart(DATE);
+const day = serviceDayStart(DATE, plan.timezone);
 const at = (sec: number) => day + sec * 1000;
 
 describe("departuresAt", () => {
@@ -271,6 +271,7 @@ describe("shared stretches of short-turns", () => {
     const plan = {
       stops,
       stations: [],
+      hubs: [],
       patterns: [
         { ...base, id: 0, stops: [0, 1, 2], dist: [0, gapM, gapM + 900] },
         { ...base, id: 1, stops: [0, 1], dist: [0, gapM] },
@@ -445,6 +446,31 @@ describe("stopsOf", () => {
       ],
     };
     expect([...stopsOf(withStation, "ST")]).toEqual(["ST", "P1"]);
+  });
+
+  it("includes platforms without a parent that the plan groups into the station", () => {
+    // Calgary's 39 Avenue: the station is named after its NB platform, and lists both.
+    const stop = (id: string, name: string) => ({ id, name, lon: 0, lat: 0 });
+    const calgary: ServicePlan = {
+      ...plan,
+      stops: [
+        ...plan.stops,
+        stop("6805", "NB 39 Avenue CTrain Station"),
+        stop("8558", "SB 39 Avenue CTrain Station"),
+      ],
+      stations: [
+        ...plan.stations,
+        {
+          id: "6805",
+          name: "39 Avenue",
+          lon: 0,
+          lat: 0,
+          routes: ["red-line"],
+          stops: ["6805", "8558"],
+        },
+      ],
+    };
+    expect([...stopsOf(calgary, "6805")].sort()).toEqual(["6805", "8558"]);
   });
 });
 

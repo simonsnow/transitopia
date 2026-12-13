@@ -3,30 +3,18 @@
 // Timestamps are Dates on both sides: the server's rows hold Dates, JSON carries ISO strings, and
 // parsing turns them back into Dates.
 //
-// Disruption and observation bodies are checked only for being objects here: their formats belong
-// to transit-core, and the server validates them (disruptionProblems, observationProblems) with
-// messages the page shows.
+// Observation bodies are checked only for being objects here: their format belongs to transit-core,
+// and the server validates them (observationProblems) with messages the page shows.
 
 import * as z from "zod";
-import type { Disruption } from "@transitopia/transit-core/disruption/types.ts";
 import type { ObservationFile } from "@transitopia/transit-core/corrections/types.ts";
 
 const object = (v: unknown) =>
   typeof v === "object" && v !== null && !Array.isArray(v);
-export const disruption = z.custom<Disruption>(object, "not a disruption");
 export const observationFile = z.custom<ObservationFile>(
   object,
   "not an observation file",
 );
-
-/** A correction's review (docs/DESIGN.md#corrections-and-previews); also the database column. */
-export const reviewState = z.enum([
-  "draft",
-  "previewing",
-  "confirmed",
-  "discarded",
-]);
-export type ReviewState = z.infer<typeof reviewState>;
 
 /** Any error: the status says what kind, `error` is for people. */
 export const errorResponse = z.object({ error: z.string() });
@@ -142,67 +130,35 @@ export type StatusResponse = z.infer<typeof statusResponse>;
 
 // ---- Corrections ------------------------------------------------------------------------------
 
-const correctionRow = <T extends z.ZodType>(body: T) =>
-  z.object({
-    id: z.string(),
-    state: reviewState,
-    /** Service dates it touches (YYYY-MM-DD). */
-    dates: z.array(z.string()),
-    body,
-    updated_at: z.coerce.date(),
-    created_by: z.string().nullable(),
-    reviewed_by: z.string().nullable(),
-    reviewed_at: z.coerce.date().nullable(),
-  });
-
-export const disruptionRow = correctionRow(disruption).extend({
-  /** The TransLink alert it was drafted from. */
-  alert_id: z.string().nullable(),
-});
-export type DisruptionRow = z.infer<typeof disruptionRow>;
-
-export const observationRow = correctionRow(observationFile).extend({
+export const observationRow = z.object({
+  id: z.string(),
+  /** The feed it's about, whose rail network's dispatcher applies it. */
+  feed_id: z.string(),
   title: z.string(),
+  /** Service dates it touches (YYYY-MM-DD). */
+  dates: z.array(z.string()),
+  body: observationFile,
+  updated_at: z.coerce.date(),
+  created_by: z.string().nullable(),
 });
 export type ObservationRow = z.infer<typeof observationRow>;
 
-/** A SkyTrain alert the server couldn't draft a disruption from, and why. */
-export const unparsedAlert = z.object({
-  id: z.string(),
-  lines: z.array(z.string()),
-  header: z.string(),
-  reason: z.string(),
-});
-export type UnparsedAlert = z.infer<typeof unparsedAlert>;
-
 export const correctionsResponse = z.object({
-  disruptions: z.array(disruptionRow),
+  /** The rail networks observations can be about: each one's id and its feed. */
+  networks: z.array(z.object({ network: z.string(), feed: z.string() })),
   observationSets: z.array(observationRow),
-  unparsedAlerts: z.array(unparsedAlert),
-  /** Service date (YYYYMMDD) → the live dispatch version. */
-  liveDispatch: z.record(z.string(), z.string()),
+  /** Rail network → service date (YYYYMMDD) → the live dispatch version. */
+  liveDispatch: z.record(z.string(), z.record(z.string(), z.string())),
 });
 export type CorrectionsResponse = z.infer<typeof correctionsResponse>;
 
-/** PUT /admin/api/observations/:id (a disruption is PUT as it is). */
+/** PUT /admin/api/observations/:id. */
 export const observationSetPut = z.object({
+  /** The feed it's about: a rail network's (CorrectionsResponse.networks). */
+  feed: z.string(),
   title: z.string().optional(),
   file: observationFile,
 });
-
-/** Service date (YYYYMMDD) → the preview dispatch version and what went into it. */
-export const previews = z.record(
-  z.string(),
-  z.object({
-    version: z.string(),
-    summary: z.object({ inputs: z.array(z.string()) }),
-  }),
-);
-export type Previews = z.infer<typeof previews>;
-
-/** POST /admin/api/:kind/:id/preview. */
-export const previewResponse = z.object({ versions: previews });
-export type PreviewResponse = z.infer<typeof previewResponse>;
 
 // ---- Features (docs/DESIGN.md#feature-ids) ---------------------------------------------------
 
@@ -234,7 +190,7 @@ export const featureFlag = z.object({
   id: z.number(),
   featureId: z.string(),
   candidates: z.array(z.string()),
-  /** code-moved-far, disappeared-nearby, cross-feed-name-match, exchange-replaced, grouping-differs. */
+  /** shared-stop, code-moved-far, disappeared-nearby, cross-feed-name-match, exchange-replaced, grouping-differs, retired-returned. */
   reason: z.string(),
   detail: z.record(z.string(), z.unknown()).nullable(),
   state: z.enum(["open", "resolved"]),

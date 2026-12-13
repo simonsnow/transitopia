@@ -5,11 +5,14 @@ import { join } from "node:path";
 import { RtService } from "../src/rt/service.ts";
 import type { CorrectionsRepo } from "../src/corrections.ts";
 
-const RAIL = { network: "skytrain", feed: "translink" };
+const RAIL = {
+  network: "skytrain",
+  feed: "translink",
+  timezone: "America/Vancouver",
+};
 /** No corrections: the dispatcher has nothing to dispatch, so its index stays empty. */
-const NO_CORRECTIONS = {
-  load: async () => ({ observations: [], disruptions: [] }),
-} as unknown as CorrectionsRepo;
+const NONE = { load: async () => ({ observations: [] }) };
+const NO_CORRECTIONS = { forNetwork: () => NONE } as unknown as CorrectionsRepo;
 
 let dir: string | undefined;
 afterEach(async () => {
@@ -27,11 +30,11 @@ describe("live dispatch by rail network", () => {
       log: () => {},
       apiKey: null,
       aisApiKey: null,
-      rail: RAIL,
+      rail: [RAIL],
       corrections: NO_CORRECTIONS,
       dispatch: {
         net: RAIL,
-        corrections: NO_CORRECTIONS,
+        corrections: NONE,
         historyDir: join(dir, "dispatch"),
         log: () => {},
       },

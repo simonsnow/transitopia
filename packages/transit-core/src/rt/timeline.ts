@@ -22,6 +22,17 @@
 //    detour alert covers it is labelled as on detour (and never taken for shifted GPS); stops its trip
 //    skips aren't its next stop and get no dwell (see Predictor); a bus still reporting a cancelled
 //    trip is labelled so;
+//  - frozen GPS (the same position repeated while TransLink's stop moves on: packages/transit-core/src/rt/stale.ts)
+//    is dropped, so the bus is predicted from its last real fix and then estimated with its delay
+//    (packages/transit-core/src/rt/carry.ts) until its GPS comes back;
+//  - where it can't be moved along its route (a fix back along its trip, or on another trip),
+//    it moves in a straight line only over a short distance: further, it stays put and jumps at
+//    the next fix, rather than being drawn across water;
+//  - a bus on a trip the timetable doesn't have (BC Transit reports runs to and from the depot
+//    under a route, with trip ids no static feed has) isn't in service, so it isn't drawn;
+//  - nor is a bus driving back along its trip, well behind where it has been: it has finished or
+//    left that trip while TransLink still reports it (seen: bus 9640 on the 240, 2026-11-07, reported
+//    its trip's last stops for half an hour while driving back to North Vancouver);
 //  - otherwise the vehicle is not shown (the caller falls back to schedule estimates when the
 //    instant isn't covered by RT data at all).
 // Pure given its inputs: the same snapshots and t always give the same answer. A fix counts as
@@ -52,6 +63,7 @@ import {
 } from "./profile.ts";
 import type { ChangesView, RtRouteAlert } from "./changes.ts";
 import type { RtSnapshot, RtVehicle } from "./types.ts";
+import { frozenFixes, type FrozenGpsConfig } from "./stale.ts";
 import { localDate, serviceDayStart, type ServiceDate } from "../time.ts";
 import type { TripDelay } from "./carry.ts";
 
@@ -70,6 +82,18 @@ export interface TimelineOptions {
   changes?: ChangesView;
   /** A detour applies to a bus within this of a stop its alert lists (m); alerts listing none apply route-wide. */
   detourNearM?: number;
+  /**
+   * A standing bus within this of a stop is at it (m; prediction's stopZoneM). Without it, a standing
+   * bus is at its next stop.
+   */
+  stopZoneM?: number;
+  /** Repeated positions that are frozen GPS are dropped (packages/transit-core/src/rt/stale.ts); without it, none are. */
+  frozenGps?: FrozenGpsConfig | undefined;
+  /**
+   * A bus is drawn in a straight line from or to a place on a route (e.g. onto another trip) at most
+   * this far (m); further, it stays put and jumps at its next fix. Without it, any distance.
+   */
+  maxJumpLineM?: number | undefined;
 }
 
 interface Obs {
@@ -86,6 +110,13 @@ interface Track {
   shift: ({ n: number; e: number } | undefined)[];
   /** Per obs: the furthest along its trip reached so far (buses don't reverse), filled lazily. */
   held: number[];
+  /**
+   * Per obs: the furthest along its trip its bus had got before it (NaN: nowhere yet), not counting
+   * fixes driving back, filled lazily.
+   */
+  reached: number[];
+  /** Per obs: whether its bus is driving back along its trip (see reversing()), filled lazily. */
+  reversing: boolean[];
   /** Per obs: whether its bus is between trips (not yet running the trip), filled lazily. */
   between: boolean[];
   /** Fetch times of snapshots that included this vehicle, sorted. */
@@ -190,6 +221,30 @@ const OBSERVED_S = 10;
 /** Nested corrections considered when working out what was shown before a fix arrived. */
 const MAX_CORRECTION_DEPTH = 3;
 
+/**
+ * Puts a bus's last real fix before a freeze (from the server) into its fixes, in time order, and
+ * drops the run of fixes repeating its position after it: frozen, unless the bus reappeared within
+ * movedM of it once the run ended (it really stood there: stale.ts).
+ */
+function restoreLastReal(tr: Track, real: Obs, cfg: FrozenGpsConfig): void {
+  const obs = tr.obs;
+  let k = obs.findIndex((o) => o.v.ts >= real.v.ts);
+  if (k < 0) k = obs.length;
+  if (obs[k]?.v.ts !== real.v.ts) obs.splice(k, 0, real);
+  const at = obs[k]!.v;
+  let end = k + 1;
+  while (
+    end < obs.length
+    && obs[end]!.v.lat === at.lat
+    && obs[end]!.v.lon === at.lon
+  )
+    end++;
+  const next = obs[end]?.v;
+  if (next && distM([at.lon, at.lat], [next.lon, next.lat]) <= cfg.movedM)
+    return;
+  obs.splice(k + 1, end - k - 1);
+}
+
 export class RtTimeline {
   private tracks = new Map<string, Track>();
   private fetchTimes: number[] = [];
@@ -200,6 +255,8 @@ export class RtTimeline {
   /** `${id}#${i}` → along shown when obs i became known, using fixes before it. */
   private shownAtFetch = new Map<string, number>();
   private delaysMemo: TripDelay[] | undefined;
+  /** Every trip a fix reports (reports()), filled lazily. */
+  private reported: Set<string> | undefined;
   /** During vehiclesAt: which vehicles (`rt:<id>`) get a delay (undefined: every one). */
   private withDelay: ((id: string) => boolean) | undefined;
   /**
@@ -222,8 +279,16 @@ export class RtTimeline {
     this.kin = kin;
     this.opts = opts;
     const sorted = [...snapshots].sort((a, b) => a.fetchedAt - b.fetchedAt);
+    /** Per vehicle, by fix time: last real fixes before frozen ones, from the server (RtSnapshot.frozen). */
+    const lastReal = new Map<string, Map<number, Obs>>();
     for (const s of sorted) {
       this.fetchTimes.push(s.fetchedAt);
+      for (const v of s.frozen ?? []) {
+        let m = lastReal.get(v.id);
+        if (!m) lastReal.set(v.id, (m = new Map()));
+        if (!m.has(v.ts))
+          m.set(v.ts, { v, knownAt: s.receivedAt ?? s.fetchedAt });
+      }
       for (const v of s.vehicles) {
         let tr = this.tracks.get(v.id);
         if (!tr)
@@ -234,6 +299,8 @@ export class RtTimeline {
               along: [],
               shift: [],
               held: [],
+              reached: [],
+              reversing: [],
               between: [],
               seenAt: [],
               delays: [],
@@ -243,11 +310,48 @@ export class RtTimeline {
         const last = tr.obs[tr.obs.length - 1];
         if (last && last.v.ts === v.ts) continue; // unchanged fix repeated across polls
         if (last && v.ts < last.v.ts) continue; // out-of-order fix
-        if (!plausible(v, last?.v)) continue;
         tr.obs.push({ v, knownAt: s.receivedAt ?? s.fetchedAt });
       }
     }
-    for (const tr of this.tracks.values()) this.dropSpikes(tr);
+    for (const [id, tr] of this.tracks) {
+      // Frozen GPS first, so the fix after a freeze is checked against where the bus really was.
+      this.dropFrozen(tr, lastReal.get(id));
+      const kept: Obs[] = [];
+      for (const o of tr.obs)
+        if (plausible(o.v, kept[kept.length - 1]?.v)) kept.push(o);
+      tr.obs = kept;
+      this.dropSpikes(tr);
+    }
+  }
+
+  /**
+   * Drops fixes whose position is frozen GPS (packages/transit-core/src/rt/stale.ts). It looks at
+   * the fixes that follow, as dropSpikes does: live, a freeze still going on is taken as one. A
+   * freeze the server saw begin (`lastReal`) is replaced by the last real fix it sent, so a bus
+   * frozen since before these snapshots begin is estimated from where it really was.
+   */
+  private dropFrozen(tr: Track, lastReal: Map<number, Obs> | undefined): void {
+    const cfg = this.opts.frozenGps;
+    if (!cfg) return;
+    for (const real of lastReal?.values() ?? []) restoreLastReal(tr, real, cfg);
+    const pp = this.pp;
+    if (!pp || tr.obs.length < 2) return;
+    const frozen = frozenFixes(
+      tr.obs.map(({ v }) => {
+        const st = v.stopId ? pp.stopById.get(v.stopId) : undefined;
+        return {
+          lat: v.lat,
+          lon: v.lon,
+          tripId: v.tripId,
+          stop: v.stopId,
+          stopAt: st ? [st.lon, st.lat] : undefined,
+        };
+      }),
+      cfg,
+      // In the first snapshot: it was there before these snapshots begin.
+      tr.seenAt[0] === this.fetchTimes[0],
+    );
+    if (frozen.size) tr.obs = tr.obs.filter((_, k) => !frozen.has(k));
   }
 
   /**
@@ -315,7 +419,10 @@ export class RtTimeline {
     return delays;
   }
 
-  /** A bus's delay as of its fix i (tripDelays). */
+  /**
+   * A bus's delay as of its fix i (tripDelays), with its next fix's (`next`), when this timeline has
+   * one: in recorded playback, what the bus did after t.
+   */
   private delayOf(
     id: string,
     tr: Track,
@@ -323,14 +430,56 @@ export class RtTimeline {
     pr: NonNullable<TimelineOptions["prediction"]>,
   ): TripDelay | null {
     const o = tr.obs[i]!;
+    const d = this.measureDelay(tr, i, pr, true);
+    if (!d) return null;
+    const n =
+      i + 1 < tr.obs.length ? this.measureDelay(tr, i + 1, pr, false) : null;
+    return {
+      ...d,
+      fixTs: o.v.ts,
+      vehicle: { id: `rt:${id}`, label: o.v.label },
+      ...(n ? { next: { ...n, fixTs: tr.obs[i + 1]!.v.ts } } : {}),
+    };
+  }
+
+  /**
+   * Fix k's delay against its trip's paced schedule: at the fix, or (`atHandover`) where this
+   * timeline shows the bus when its prediction runs out (see tripDelays). A bus between trips is
+   * waiting for its departure, not early: late only by how far past its departure time it still
+   * waits (seen: bus 2281 laying over at UBC Exchange, 2026-11-07, measured 12 min early against its
+   * 12:22 departure, so an estimate ran its trip from 12:10).
+   */
+  private measureDelay(
+    tr: Track,
+    k: number,
+    pr: NonNullable<TimelineOptions["prediction"]>,
+    atHandover: boolean,
+  ): Pick<TripDelay, "tripId" | "serviceDate" | "delay" | "schedSec"> | null {
+    const o = tr.obs[k]!;
     const trip = this.trip(o.v.tripId);
-    const along = this.alongOf(tr, i);
-    if (!trip || trip.route.kind !== "bus" || Number.isNaN(along)) return null;
+    const along = this.alongOf(tr, k);
+    if (
+      !trip
+      || trip.route.kind !== "bus"
+      || Number.isNaN(along)
+      || this.hidden(tr, k)
+    )
+      return null;
     const { date } = this.serviceTime(trip, o.v.ts);
     const secOf = (ms: number) =>
       (ms - serviceDayStart(date, this.opts.timezone)) / 1000;
+    if (this.isBetween(tr, k)) {
+      const dep = trip.dep[0]!;
+      return {
+        tripId: trip.trip.id,
+        serviceDate: date,
+        delay: Math.max(0, secOf(o.v.ts) - dep),
+        schedSec: dep,
+      };
+    }
     const handover = o.v.ts + this.extrapolateS(o.v.ts) * 1000;
-    const shown = this.shownAlong(tr, i, handover)?.along;
+    const shown =
+      atHandover ? this.shownAlong(tr, k, handover)?.along : undefined;
     const end = trip.pattern.dist[trip.pattern.dist.length - 1]!;
     const [ms, a] =
       shown !== undefined && shown < end - 1 ?
@@ -342,9 +491,17 @@ export class RtTimeline {
       serviceDate: date,
       delay,
       schedSec: secOf(ms) - delay,
-      fixTs: o.v.ts,
-      vehicle: { id: `rt:${id}`, label: o.v.label },
     };
+  }
+
+  /** Whether any fix in this timeline reports `tripId` (in recorded playback: the trip ran). */
+  reports(tripId: string): boolean {
+    if (!this.reported) {
+      this.reported = new Set();
+      for (const tr of this.tracks.values())
+        for (const o of tr.obs) if (o.v.tripId) this.reported.add(o.v.tripId);
+    }
+    return this.reported.has(tripId);
   }
 
   get size(): number {
@@ -427,15 +584,21 @@ export class RtTimeline {
         out.push(this.interpolate(id, tr, i, t));
         continue;
       }
-      // No usable later fix: predict, but only while the vehicle is still being reported.
-      if ((t - o0.v.ts) / 1000 > this.extrapolateS(o0.v.ts)) continue;
       const lastSeen = floorValue(tr.seenAt, t);
-      if (
+      // Absent from the latest snapshot: it has left service.
+      const gone =
         latestFetch !== undefined
         && lastSeen !== undefined
-        && latestFetch > lastSeen
-      )
-        continue;
+        && latestFetch > lastSeen;
+      if (!gone && this.waiting(tr, i, t)) {
+        const st = this.standing(id, tr, i, t);
+        if (st) {
+          out.push(st);
+          continue;
+        }
+      }
+      // No usable later fix: predict, but only while the vehicle is still being reported.
+      if ((t - o0.v.ts) / 1000 > this.extrapolateS(o0.v.ts) || gone) continue;
       out.push(this.extrapolate(id, tr, i, t));
     }
     return out;
@@ -594,6 +757,28 @@ export class RtTimeline {
     return between;
   }
 
+  /**
+   * Whether obs i's bus, between trips, is still waiting at t however long since that fix: its next
+   * fix finds it in the same place, waiting for the same trip (it stood there: seen, bus 2281 at UBC
+   * Exchange, 2026-11-07, reported the same fix for 10 min of its layover), or, with no next fix yet,
+   * its trip isn't due to leave until after t.
+   */
+  private waiting(tr: Track, i: number, t: number): boolean {
+    if (!this.isBetween(tr, i)) return false;
+    const o = tr.obs[i]!;
+    const next = tr.obs[i + 1];
+    if (next)
+      return (
+        next.v.tripId === o.v.tripId
+        && this.isBetween(tr, i + 1)
+        && distM([o.v.lon, o.v.lat], [next.v.lon, next.v.lat]) < STILL_M
+      );
+    const trip = this.trip(o.v.tripId);
+    if (!trip) return false;
+    const { date } = this.serviceTime(trip, o.v.ts);
+    return t < serviceDayStart(date, this.opts.timezone) + trip.dep[0]! * 1000;
+  }
+
   /** Obs i's bus standing where it's drawn for that fix (on its route), or undefined if it can't be placed. */
   private standing(
     id: string,
@@ -621,9 +806,80 @@ export class RtTimeline {
     });
   }
 
-  /** Between trips and not at its next trip's first stop: not drawn. */
+  /**
+   * Not drawn: on a trip the timetable doesn't have (not in service: e.g. BC Transit's runs to and
+   * from the depot, reported under a route), or between trips and not at its next trip's first stop.
+   */
   private hidden(tr: Track, k: number): boolean {
+    const { tripId } = tr.obs[k]!.v;
+    if (this.pp && tripId !== undefined && !this.pp.tripIndex.has(tripId))
+      return true;
+    if (this.isReversing(tr, k)) return true;
     return this.isBetween(tr, k) && Number.isNaN(this.alongOf(tr, k));
+  }
+
+  /**
+   * Where obs k is on its trip's route (wherever along it: unlike alongOf, not only ahead of the
+   * last fix) when that's more than BACKTRACK_MAX_M behind `reached`, the furthest its bus had got;
+   * NaN when it isn't on its route, isn't that far behind, or is between trips.
+   */
+  private behindAlong(tr: Track, k: number, reached: number): number {
+    if (Number.isNaN(reached) || this.isBetween(tr, k)) return NaN;
+    const a = this.alongOf(tr, k);
+    if (!Number.isNaN(a) && a >= reached - BACKTRACK_MAX_M) return NaN;
+    const o = tr.obs[k]!;
+    const s = this.shape(o.v.tripId);
+    if (!s) return NaN;
+    const p = projectOnto(s.coords, s.cum, [o.v.lon, o.v.lat]);
+    return p.offset < MAX_SNAP_OFFSET && p.along < reached - BACKTRACK_MAX_M ?
+        p.along
+      : NaN;
+  }
+
+  /**
+   * Whether obs k's bus is driving back along its trip: more than BACKTRACK_MAX_M behind where it
+   * had got, and further back than the fix before it was (when that was driving back too) or than
+   * the fix after it is (by more than JITTER_M). Its trip is over, whatever TransLink says, so it
+   * isn't drawn (hidden()). One fix back on its own is a correction (heldAlong), not this.
+   */
+  private isReversing(tr: Track, k: number): boolean {
+    for (let j = tr.reversing.length; j <= k; j++) {
+      const o = tr.obs[j]!;
+      const prev = j > 0 ? tr.obs[j - 1] : undefined;
+      const sameAsPrev = prev !== undefined && prev.v.tripId === o.v.tripId;
+      let reached = NaN;
+      if (sameAsPrev) {
+        const r = tr.reached[j - 1]!;
+        if (tr.reversing[j - 1]) reached = r;
+        else {
+          // A fix back that isn't driving back is a correction: progress counts from there.
+          const back = this.behindAlong(tr, j - 1, r);
+          const a = this.alongOf(tr, j - 1);
+          reached =
+            !Number.isNaN(back) ? back
+            : Number.isNaN(a) ? r
+            : Number.isNaN(r) ? a
+            : Math.max(r, a);
+        }
+      }
+      tr.reached.push(reached);
+      const b = this.behindAlong(tr, j, reached);
+      let reversing = false;
+      if (!Number.isNaN(b)) {
+        if (sameAsPrev && tr.reversing[j - 1]) {
+          const pb = this.behindAlong(tr, j - 1, tr.reached[j - 1]!);
+          reversing = b <= pb + JITTER_M;
+        }
+        const next = tr.obs[j + 1];
+        if (!reversing && next && next.v.tripId === o.v.tripId) {
+          // The next fix's furthest point is this one's: this one is behind it.
+          const nb = this.behindAlong(tr, j + 1, reached);
+          reversing = nb < b - JITTER_M;
+        }
+      }
+      tr.reversing.push(reversing);
+    }
+    return tr.reversing[k]!;
   }
 
   /** Where obs k is drawn on its route (at its held along), if it can be placed there. */
@@ -728,7 +984,7 @@ export class RtTimeline {
   ): VehicleState {
     const o0 = tr.obs[i]!;
     const o1 = tr.obs[i + 1]!;
-    const f = (t - o0.v.ts) / (o1.v.ts - o0.v.ts);
+    let f = (t - o0.v.ts) / (o1.v.ts - o0.v.ts);
     const sameTrip = o0.v.tripId !== undefined && o0.v.tripId === o1.v.tripId;
     const s = sameTrip ? this.shape(o0.v.tripId) : null;
     if (s) {
@@ -780,9 +1036,26 @@ export class RtTimeline {
       }
     }
     // Straight line between where each fix is shown (on its route where it can be placed), so e.g.
-    // a bus switching trips moves from where it was drawn rather than jumping to the raw fix.
-    const [lon0, lat0] = this.shownPoint(tr, i) ?? [o0.v.lon, o0.v.lat];
-    const [lon1, lat1] = this.shownPoint(tr, i + 1) ?? [o1.v.lon, o1.v.lat];
+    // a bus switching trips moves from where it was drawn rather than jumping to the raw fix. But
+    // a straight line from or to a place on a route is no way a bus drives once it's long (e.g. a
+    // stale fix near the end of its trip, then one back at its start, which isn't placed on the
+    // route since buses don't go back along it: drawn over Burrard Inlet), nor back along its trip
+    // at all: it stays put and jumps at the next fix instead. Between two fixes off any route
+    // (e.g. to or from the depot), the straight line stays.
+    const p0 = this.shownPoint(tr, i);
+    const p1 = this.shownPoint(tr, i + 1);
+    const [lon0, lat0] = p0 ?? [o0.v.lon, o0.v.lat];
+    const [lon1, lat1] = p1 ?? [o1.v.lon, o1.v.lat];
+    if (
+      (sameTrip && p0 && p1)
+      || ((p0 || p1)
+        && distM([lon0, lat0], [lon1, lat1])
+          > (this.opts.maxJumpLineM ?? Number.POSITIVE_INFINITY))
+    ) {
+      const st = p0 && this.standing(id, tr, i, t);
+      if (st) return st;
+      f = 0;
+    }
     const lon = lon0 + (lon1 - lon0) * f;
     const lat = lat0 + (lat1 - lat0) * f;
     // E.g. a bus switching trips while laying over: fixes metres apart say nothing about heading.
@@ -844,11 +1117,13 @@ export class RtTimeline {
         const a = this.alongOf(tr, k);
         if (!Number.isNaN(a)) recent.unshift({ along: a, ts: tr.obs[k]!.v.ts });
       }
+      // Holding to the timetable where buses do (timing points, layovers, before the trip starts).
       const w = pr.predictor.walk(
         c,
         d0,
         dt,
         pr.predictor.paceFactor(c, recent),
+        this.serviceTime(trip, o0.v.ts).sec,
       );
       return { along: Math.min(length, w.along), speed: w.speed };
     }
@@ -976,6 +1251,8 @@ export class RtTimeline {
     const kin =
       trip?.kin ?? kinematicsFor(this.kin, route?.mode ?? "bus", v.routeKey);
     let stop = v.stopId ? this.pp?.stopById.get(v.stopId) : undefined;
+    /** Whether a standing bus is at a stop (else held in traffic, and its stop is the next one). */
+    let atStop = true;
     const wantDelay = this.withDelay?.(`rt:${id}`) ?? true;
     let delay = v.delay;
     const notes: string[] = [];
@@ -1027,7 +1304,18 @@ export class RtTimeline {
       // already passed (86 % of recorded fixes, 2026-10-01 to 10-12), and its delay is from trip
       // updates up to a poll interval old. Without a predictor there's no paced schedule to measure
       // against, so TransLink's delay stays.
-      const actual = trip.pattern.dist.findIndex((d) => d > onRoute.along);
+      const { dist } = trip.pattern;
+      let actual = dist.findIndex((d) => d > onRoute.along);
+      // A standing bus is at the stop it's standing at, which its GPS often puts a few metres past
+      // the stop's point on the shape: the stop behind, when that's the nearer one in the stop zone.
+      const zone = this.opts.stopZoneM;
+      if (speed === 0 && zone !== undefined) {
+        const prev = actual >= 0 ? actual - 1 : dist.length - 1;
+        const behind = prev >= 0 ? onRoute.along - dist[prev]! : Infinity;
+        const ahead = actual >= 0 ? dist[actual]! - onRoute.along : Infinity;
+        if (behind <= zone && behind < ahead) actual = prev;
+        atStop = Math.min(behind, ahead) <= zone;
+      }
       stop =
         actual >= 0 ?
           this.pp.plan.stops[trip.pattern.stops[actual]!]
@@ -1091,7 +1379,7 @@ export class RtTimeline {
       status:
         speed !== undefined && speed > 0 ? "moving"
         : next ? "layover"
-        : speed === 0 ? "dwell"
+        : speed === 0 && atStop ? "dwell"
         : "moving",
       provenance,
       source: this.opts.source,
@@ -1101,7 +1389,10 @@ export class RtTimeline {
       observedAt: basis.v.ts,
     };
     if (speed !== undefined) s.speed = speed;
-    if (stop) s.stopName = stop.name;
+    if (stop) {
+      s.stopName = stop.name;
+      s.stopId = stop.id;
+    }
     if (v.label) s.label = v.label;
     if (wantDelay && delay !== undefined) s.delay = delay;
     if (notes.length) s.note = notes.join(". ");

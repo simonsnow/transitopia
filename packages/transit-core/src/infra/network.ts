@@ -1,6 +1,6 @@
 // Build the track network (segments, nodes with turns, stop positions) from way/node data
-// (packages/transit-core/DESIGN.md#track-graph). Used by pipelines/import-osm.ts for OpenStreetMap and by scenarios, which feed it the
-// base network plus future/custom track.
+// (packages/transit-core/DESIGN.md#track-graph). Used by pipelines/import-osm.ts for OpenStreetMap and by
+// infra/compose.ts, which feeds it the imported network plus track missing from OSM.
 //
 // Segments are ways split at junctions/switches (ids "w<wayId>.<piece>", stable while the way is
 // unchanged). Turns at each node are derived from geometry: a train may pass between two segment
@@ -47,7 +47,7 @@ export interface OsmWay {
 }
 
 export function kindOf(tags: Record<string, string>): SegmentKind {
-  // Explicit kind (scenarios, round-tripped networks).
+  // Explicit kind (added track, round-tripped networks).
   if (tags["viz:kind"]) return tags["viz:kind"] as SegmentKind;
   const name = tags.name ?? "";
   if (/tail/i.test(name)) return "tail";
@@ -78,6 +78,8 @@ export function buildNetwork(
   wayLines: Map<number, Set<LineKey>>,
   stopNodes: OsmNode[],
   meta: InfraCollection["metadata"],
+  /** Its kind of rail in OSM (network.json → osm.railway): other track is under works. */
+  railway = "subway",
 ): { fc: InfraCollection; stats: Record<string, number> } {
   // Vertex nodes: way endpoints, nodes shared between ways (or repeated), and tagged nodes.
   const uses = new Map<number, number>();
@@ -141,7 +143,7 @@ export function buildNetwork(
     if (tags.layer) props.layer = Number(tags.layer);
     if (tags.bridge && tags.bridge !== "no") props.bridge = true;
     if (tags.tunnel && tags.tunnel !== "no") props.tunnel = true;
-    if (tags.railway !== "subway") props.works = true;
+    if (tags.railway !== railway) props.works = true;
     segProps.set(p.id, props);
     segCoords.set(p.id, coords);
     segFeatures.push({

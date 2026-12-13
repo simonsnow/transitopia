@@ -2,10 +2,18 @@
 // fields we use. The URLs may carry an API key: they never appear in errors or logs.
 
 import GtfsRealtimeBindings from "gtfs-realtime-bindings";
+import { alertText } from "@transitopia/transit-core/rt/alert-html.ts";
 import {
   realtimeUrl,
   type FeedRealtime,
 } from "@transitopia/transit-core/config.ts";
+import {
+  addDays,
+  isServiceDate,
+  serviceDayStart,
+  type ServiceDate,
+} from "@transitopia/transit-core/time.ts";
+import type { TripStopTimes } from "@transitopia/data/gtfs-day.ts";
 
 /** Where and how to fetch a feed's real-time data. */
 export interface Upstream {
@@ -40,6 +48,15 @@ export interface DecodedPositions {
 export type TripDelays = Map<
   string,
   { bySeq: [number, number][]; trip?: number | undefined }
+>;
+
+/**
+ * tripId → predicted times (epoch s) of stops sent with a time but no delay, by stop sequence: what
+ * `delaysFromTimes` turns into delays.
+ */
+export type TripTimes = Map<
+  string,
+  { startDate?: string | undefined; bySeq: [number, number][] }
 >;
 
 /** A trip in the trip-updates feed, as sent. */
@@ -90,8 +107,8 @@ type FeedObject = {
         stopSequence?: number;
         stopId?: string;
         scheduleRelationship?: number;
-        arrival?: { delay?: number };
-        departure?: { delay?: number };
+        arrival?: { delay?: number; time?: number };
+        departure?: { delay?: number; time?: number };
       }[];
     };
     id?: string;
@@ -145,6 +162,9 @@ export async function fetchAlerts(
   for (const e of feed.entity ?? []) {
     const a = e.alert;
     if (!a || !e.id) continue;
+    // Plain text, whatever the feed sends (Calgary's is HTML, its effect in the markup).
+    const text = alertText(english(a.headerText), english(a.descriptionText));
+    const effect = a.effect ?? text.effect;
     out.push({
       id: e.id,
       routeIds: [
@@ -181,12 +201,42 @@ export async function fetchAlerts(
         ...(p.end ? { end: p.end * 1000 } : {}),
       })),
       ...(a.cause !== undefined ? { cause: a.cause } : {}),
-      ...(a.effect !== undefined ? { effect: a.effect } : {}),
-      header: english(a.headerText),
-      description: english(a.descriptionText),
+      ...(effect !== undefined ? { effect } : {}),
+      header: text.header,
+      description: text.description,
     });
   }
   return out;
+}
+
+/**
+ * A request that failed in the network (connecting, or the connection dropping) rather than with an
+ * HTTP status or a timeout of our own: worth retrying soon (config/server/server.json → pollRetry).
+ */
+export class NetworkError extends Error {}
+
+/**
+ * A response that isn't a whole GTFS-RT message: Calgary's files are sometimes cut short at a 4 KiB
+ * boundary, with a Content-Length to match (config/feeds/calgary-transit/README.md#real-time). The
+ * next version of the file is usually whole, so this is retried soon too.
+ */
+export class UndecodableError extends Error {}
+
+/**
+ * Rethrows a failure of `fetch` or of reading its body as a NetworkError naming its cause (undici says
+ * only "fetch failed", with the reason in `cause`), unless our own signal ended it.
+ */
+function networkError(e: unknown, what: string, signal?: AbortSignal): never {
+  if (signal?.aborted || !(e instanceof TypeError)) throw e;
+  let cause: unknown = e.cause;
+  if (cause instanceof AggregateError && cause.errors.length)
+    cause = cause.errors[0];
+  const detail =
+    cause instanceof Error ?
+      ` (${(cause as { code?: string }).code ?? cause.name}: ${cause.message})`
+    : "";
+  // Undici's causes name the host, never the path or query (where a key would be).
+  throw new NetworkError(`${what}: ${e.message}${detail}`);
 }
 
 async function fetchFeed(
@@ -194,15 +244,27 @@ async function fetchFeed(
   endpoint: keyof FeedRealtime["urls"],
   signal?: AbortSignal,
 ): Promise<{ feed: FeedObject; bytes: number }> {
+  // Never include the URL in errors: it may contain the key.
+  const what = `${up.name} ${endpoint}`;
   const res = await fetch(realtimeUrl(up.rt, endpoint, up.apiKey), {
     headers: { "User-Agent": "Transitopia (+https://www.transitopia.org)" },
     signal: signal ?? null,
-  });
-  // Never include the URL in errors: it may contain the key.
-  if (!res.ok) throw new Error(`${up.name} ${endpoint}: HTTP ${res.status}`);
-  const buf = new Uint8Array(await res.arrayBuffer());
+  }).catch((e: unknown) => networkError(e, what, signal));
+  if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
+  const buf = new Uint8Array(
+    await res
+      .arrayBuffer()
+      .catch((e: unknown) => networkError(e, what, signal)),
+  );
   const { FeedMessage } = GtfsRealtimeBindings.transit_realtime;
-  const msg = FeedMessage.decode(buf);
+  let msg;
+  try {
+    msg = FeedMessage.decode(buf);
+  } catch (e) {
+    throw new UndecodableError(
+      `${what}: ${buf.byteLength} bytes that don't decode (${e instanceof Error ? e.message : String(e)})`,
+    );
+  }
   const feed = FeedMessage.toObject(msg, {
     longs: Number,
     enums: Number,
@@ -243,6 +305,8 @@ export async function fetchTripUpdates(
   signal?: AbortSignal,
 ): Promise<{
   delays: TripDelays;
+  /** Stops with a predicted time and no delay (Calgary's are all like this). */
+  times: TripTimes;
   changes: TripChange[];
   trips: TripRef[];
   headerTs: number | undefined;
@@ -250,6 +314,7 @@ export async function fetchTripUpdates(
 }> {
   const { feed, bytes } = await fetchFeed(up, "tripUpdates", signal);
   const delays: TripDelays = new Map();
+  const times: TripTimes = new Map();
   const changes: TripChange[] = [];
   const trips: TripRef[] = [];
   for (const e of feed.entity ?? []) {
@@ -259,14 +324,19 @@ export async function fetchTripUpdates(
     const cancelled = tu.trip?.scheduleRelationship === TRIP_CANCELED;
     const bySeq: [number, number][] = [];
     const skippedStopIds: string[] = [];
+    const timed: [number, number][] = [];
     for (const u of tu.stopTimeUpdate ?? []) {
       if (u.scheduleRelationship === STOP_SKIPPED) {
         if (u.stopId) skippedStopIds.push(u.stopId);
         continue;
       }
       const d = u.arrival?.delay ?? u.departure?.delay;
-      if (u.stopSequence !== undefined && d !== undefined)
-        bySeq.push([u.stopSequence, d]);
+      if (u.stopSequence === undefined) continue;
+      if (d !== undefined) bySeq.push([u.stopSequence, d]);
+      else {
+        const t = u.arrival?.time ?? u.departure?.time;
+        if (t) timed.push([u.stopSequence, t]);
+      }
     }
     const ref: TripRef = { tripId, stopDelays: bySeq.length };
     if (tu.trip?.routeId) ref.routeId = tu.trip.routeId;
@@ -281,10 +351,91 @@ export async function fetchTripUpdates(
     if (cancelled) continue;
     bySeq.sort((a, b) => a[0] - b[0]);
     delays.set(tripId, { bySeq, trip: tu.delay });
+    if (timed.length)
+      times.set(tripId, { startDate: tu.trip?.startDate, bySeq: timed });
   }
   const headerTs =
     feed.header?.timestamp ? feed.header.timestamp * 1000 : undefined;
-  return { delays, changes, trips, headerTs, bytes };
+  return { delays, times, changes, trips, headerTs, bytes };
+}
+
+/**
+ * Adds delays worked out from predicted times (`times`) to `delays`: each stop's predicted time less
+ * its scheduled time on the trip's service date, for stops without a delay of their own. The date is
+ * the trip's start_date where it's sent; otherwise whichever date in `schedule` running the trip
+ * puts it closest to its timetable (a trip_id usually runs every day, and after midnight yesterday's
+ * trips are still out). Trips not in `schedule` are left as they are.
+ *
+ * Times stamped on the wrong day are counted from that day: Calgary's evening predictions are a day
+ * ahead (config/feeds/calgary-transit/README.md#real-time), and no bus is half a day early or late.
+ */
+export function delaysFromTimes(
+  delays: TripDelays,
+  times: TripTimes,
+  /** Each service date's scheduled stop times (scheduledStopTimes). */
+  schedule: ReadonlyMap<ServiceDate, ReadonlyMap<string, TripStopTimes>>,
+  tz: string,
+): void {
+  const dayStart = new Map<ServiceDate, number>();
+  const startOf = (d: ServiceDate) => {
+    let s = dayStart.get(d);
+    if (s === undefined) dayStart.set(d, (s = serviceDayStart(d, tz) / 1000));
+    return s;
+  };
+  for (const [tripId, t] of times) {
+    const dates =
+      t.startDate && isServiceDate(t.startDate) ?
+        [t.startDate]
+      : [...schedule.keys()];
+    let best: [number, number][] | undefined;
+    let bestErr = Infinity;
+    for (const date of dates) {
+      const st = schedule.get(date)?.get(tripId);
+      if (!st) continue;
+      const pairs: [seq: number, at: number, scheduled: number][] = [];
+      for (const [seq, at] of t.bySeq) {
+        const i = indexOfSeq(st.seq, seq);
+        if (i >= 0) pairs.push([seq, at, st.s[i]!]);
+      }
+      if (!pairs.length) continue;
+      // The day the times were stamped on: the trip's, unless the stop nearest its timetable is
+      // more than half a day off.
+      let start = startOf(date);
+      const nearest = pairs.reduce((a, b) =>
+        Math.abs(b[1] - start - b[2]) < Math.abs(a[1] - start - a[2]) ? b : a,
+      );
+      const days = Math.round((nearest[1] - start - nearest[2]) / DAY_S);
+      if (days) start = startOf(addDays(date, days));
+      const out = pairs.map(([seq, at, s]): [number, number] => [
+        seq,
+        Math.round(at - start - s),
+      ]);
+      const err = Math.min(...out.map(([, d]) => Math.abs(d)));
+      if (err < bestErr) [best, bestErr] = [out, err];
+    }
+    if (!best) continue;
+    const d = delays.get(tripId) ?? { bySeq: [] };
+    const have = new Set(d.bySeq.map(([seq]) => seq));
+    d.bySeq.push(...best.filter(([seq]) => !have.has(seq)));
+    d.bySeq.sort((a, b) => a[0] - b[0]);
+    delays.set(tripId, d);
+  }
+}
+
+const DAY_S = 86_400;
+
+/** Binary search in a sorted Int32Array; -1 if absent. */
+function indexOfSeq(a: Int32Array, v: number): number {
+  let lo = 0;
+  let hi = a.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const x = a[mid]!;
+    if (x === v) return mid;
+    if (x < v) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
 }
 
 /** What a trip-updates poll held, and how well it matched the buses in the latest positions poll. */

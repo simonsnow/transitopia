@@ -15,6 +15,7 @@ import type { StatsConfig } from "./rt/stats.ts";
 import type { CadenceConfig, PollBand, PollSchedule } from "./rt/budget.ts";
 import type { PredictionConfig } from "./rt/profile.ts";
 import type { CarryConfig } from "./rt/carry.ts";
+import type { FrozenGpsConfig } from "./rt/stale.ts";
 import type { AisMatchConfig } from "./ais/match.ts";
 import type { GlideConfig } from "./ais/glide.ts";
 import type { RouteKind, RouteMode } from "./plan/types.ts";
@@ -53,7 +54,6 @@ const dispatch = z.strictObject({
   minHoldS: nonNeg,
   maxWaitS: pos,
   crossingBufferS: nonNeg,
-  singleTrackHeadwayS: pos,
   revenueFirst: z.boolean(),
 });
 
@@ -66,6 +66,7 @@ const kinematicsShape = {
   minCruiseFraction: share,
   dwell: nonNeg,
   length: pos,
+  carLength: pos.exactOptional(),
   width: pos,
   profile: z.enum(["trapezoid", "linear"]),
 };
@@ -105,6 +106,9 @@ const kinematics: z.ZodType<KinematicsConfig> = z
 
 // --- operations.json ---
 
+/** A time of day, "HH:MM", in seconds since the service day's start. */
+const secondOfDay = hhmm.transform((t) => minuteOfDay(t) * 60);
+
 const operations: z.ZodType<OperationsConfig> = z.strictObject({
   fleets: z.strictObject({ groups: z.array(z.array(z.string()).min(1)) }),
   turnback: z.strictObject({
@@ -116,7 +120,6 @@ const operations: z.ZodType<OperationsConfig> = z.strictObject({
     speedFactor: pos,
     unloadS: nonNeg,
     reversalS: nonNeg,
-    blockBonusS: nonNeg,
   }),
   yard: z.strictObject({
     maxDeadheadM: pos,
@@ -125,6 +128,13 @@ const operations: z.ZodType<OperationsConfig> = z.strictObject({
     runIntoYardM: nonNeg,
     againstTrafficPenalty: nonNeg,
   }),
+  consists: z
+    .strictObject({
+      cars: z.number().int().positive(),
+      peakCars: z.number().int().positive(),
+      peaks: z.array(z.tuple([secondOfDay, secondOfDay])),
+    })
+    .exactOptional(),
 });
 
 // --- config/server/: server.json, recording.json ---
@@ -138,11 +148,19 @@ const tripUpdatesHealth = z.strictObject({
 
 const server = z.strictObject({
   port: z.number().int().min(1).max(65535),
-  /** Live dispatch (apps/server/README.md#live-dispatch-and-previews). */
+  /** Live dispatch (apps/server/README.md#live-dispatch). */
   dispatchCheckS: pos,
   dispatchWindowDays: count,
   /** The default for every feed; feed.json → realtime.tripUpdatesHealth overrides it. */
   tripUpdatesHealth,
+  /** Quick retries of polls that fail in the network or don't decode (apps/server/README.md#real-time-service). */
+  pollRetry: z.strictObject({
+    networkErrorS: pos,
+    undecodableS: pos,
+    retries: count,
+  }),
+  /** How long an upstream poll may take, the download included. */
+  fetchTimeoutS: pos,
   /** /healthz fails when the disk holding var/ is fuller than this share. */
   diskMaxUsed: share,
 });
@@ -175,7 +193,10 @@ const recording = z.strictObject({
   observed,
   stats,
   afterServiceDayH: pos,
+  /** The zone of the server's own schedule: dataBuildAt and the keys of jobs that aren't per feed. */
+  timezone: z.string().min(1),
   dataBuildAt: hhmm,
+  initialBuildProfileMaxAgeH: pos,
 });
 
 // --- config/features/reconcile.json ---
@@ -186,17 +207,34 @@ const reconcile = z.strictObject({
   disappearedNearM: pos,
   stationMatchM: pos,
   exchangeReplacedM: pos,
+  exchangeMatchM: pos,
+  sharedStopCodeM: pos,
+  sharedStopM: pos,
+});
+
+// --- config/features/osm-stops.json ---
+
+const osmStops = z.strictObject({
+  matchM: pos,
 });
 
 // --- config/cycling/cycling.json ---
 
 const cycling = z.strictObject({
-  area: z.strictObject({
-    id: z
-      .string()
-      .regex(/^[a-z0-9-]+$/, "expected lowercase letters, digits and -"),
-    extract: z.url({ protocol: /^https$/ }),
-  }),
+  /**
+   * The OSM extracts the map covers (Geofabrik's daily .osm.pbf files), filtered one by one and
+   * merged (pipelines/extract-cycling-osm.ts). The map has one area, whatever it covers.
+   */
+  extracts: z
+    .array(
+      z
+        .url({ protocol: /^https$/ })
+        .regex(
+          /\/[a-z0-9-]+-latest\.osm\.pbf$/,
+          "expected a …/<name>-latest.osm.pbf URL",
+        ),
+    )
+    .min(1),
   classify: z.strictObject({
     calmMaxSpeedKmh: pos,
   }),
@@ -204,25 +242,44 @@ const cycling = z.strictObject({
 
 // --- config/feeds/<feed>/routes.json ---
 
-const routeKinds = ["skytrain", "shape", "bus"] as const satisfies RouteKind[];
+const routeKinds = ["track", "shape", "bus"] as const satisfies RouteKind[];
 const routeModes = [
   "skytrain",
+  "light-rail",
   "ferry",
   "rail",
   "bus",
 ] as const satisfies RouteMode[];
 
 /** GTFS routes are selected by name, never by route_id (which changes between feeds). */
+const namePattern = z
+  .string()
+  .min(1)
+  .refine((p) => {
+    try {
+      new RegExp(p);
+      return true;
+    } catch {
+      return false;
+    }
+  }, "expected a regular expression");
 const routeMatch = z
   .strictObject({
     route_long_name: z.string().min(1).exactOptional(),
     route_short_name: z.string().min(1).exactOptional(),
     /** In the GTFS: its agency_id. */
     agency: z.string().min(1).exactOptional(),
+    /**
+     * A regular expression the whole name must match, ignoring case, for a family of routes in one
+     * entry (Calgary's school routes: "^(69[7-9]|[78]\\d\\d)$"). Allowed in `exclude` only: an
+     * override must match one route.
+     */
+    route_long_name_pattern: namePattern.exactOptional(),
+    route_short_name_pattern: namePattern.exactOptional(),
   })
   .refine(
-    (m) => m.route_long_name !== undefined || m.route_short_name !== undefined,
-    "match needs route_long_name or route_short_name",
+    (m) => Object.keys(m).length > 0,
+    "match needs route_long_name or route_short_name (or a _pattern)",
   );
 
 /**
@@ -233,8 +290,22 @@ const route = z.strictObject({
   /** The route's key, what other config (kinematics, ferries, AIS) and URLs name it by. */
   key: z.string().min(1),
   /** Several: one route drawn for every GTFS route they match (Hullo's one route per direction). */
-  match: z.union([routeMatch, z.array(routeMatch).min(2)]),
+  match: z
+    .union([routeMatch, z.array(routeMatch).min(2)])
+    .refine(
+      (m) =>
+        [m]
+          .flat()
+          .every(
+            (x) =>
+              x.route_long_name_pattern === undefined
+              && x.route_short_name_pattern === undefined,
+          ),
+      "name patterns are for exclude only",
+    ),
   label: z.string().min(1).exactOptional(),
+  /** What riders know the service as, where that isn't its operator (`PlanRoute.serviceName`). */
+  serviceName: z.string().min(1).exactOptional(),
   kind: z.enum(routeKinds).exactOptional(),
   mode: z.enum(routeModes).exactOptional(),
   /** Drawn in its own colour (`PlanRoute.brand`): by default rail and ferries, not buses. */
@@ -315,6 +386,10 @@ const prediction = z.strictObject({
   baselineWindowM: pos,
   minBinMetres: nonNeg,
   minStopPasses: count,
+  holdEarlyS: nonNeg,
+  holdTolS: nonNeg,
+  holdShare: share,
+  minHoldVisits: count,
   defaultSpeedMps: pos,
   defaultDwellS: nonNeg,
   minDwellS: nonNeg,
@@ -337,6 +412,13 @@ const carryShape = z.strictObject({
 });
 const carry: z.ZodType<CarryConfig> = carryShape;
 
+const frozenGpsShape = z.strictObject({
+  stopFarM: pos,
+  movedM: pos,
+  maxGapS: pos,
+});
+const frozenGps: z.ZodType<FrozenGpsConfig> = frozenGpsShape;
+
 // How the map uses real-time data, resolved from config/defaults/rt.json and a feed's operator's
 // and its own overrides (resolveRt). How often each feed is polled, and the thresholds that follow from it,
 // are the feed's (feed.json → realtime).
@@ -345,6 +427,8 @@ const rt = z.strictObject({
   clientPollMaxS: pos,
   clientPollSlackS: nonNeg,
   detourNearM: pos,
+  frozenGps,
+  maxJumpLineM: pos,
   prediction,
   carry,
 });
@@ -438,6 +522,8 @@ const rtLayer = z.strictObject({
   prediction: prediction.partial().exactOptional(),
   carry: carryShape.partial().exactOptional(),
   detourNearM: pos.exactOptional(),
+  frozenGps: frozenGpsShape.partial().exactOptional(),
+  maxJumpLineM: pos.exactOptional(),
 });
 
 // --- config/feeds/<feed>/feed.json ---
@@ -448,6 +534,15 @@ const slug = z
   .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, "expected a lower-case-slug");
 const httpsUrl = z.url({ protocol: /^https$/ });
 const API_KEY_SLOT = "{apiKey}";
+
+/** A regular expression whose first group is the short form of an id (packages/transit-core/src/plan/display.ts). */
+const shortPattern = z.string().refine((p) => {
+  try {
+    return new RegExp(`${p}|`).exec("")!.length > 1;
+  } catch {
+    return false;
+  }
+}, "expected a regular expression with a group");
 
 const feedRealtime = z
   .strictObject({
@@ -471,6 +566,12 @@ const feedRealtime = z
     extrapolateSlackS: nonNeg,
     /** Overrides of config/server/server.json → tripUpdatesHealth. */
     tripUpdatesHealth: tripUpdatesHealth.partial().exactOptional(),
+    /**
+     * How a static route_id becomes the one the real-time feeds use, where they differ: a regular
+     * expression whose first group is the real-time id (Calgary's static "93-20800" is "93" in
+     * trip updates and alerts). Without it, or without a match, the ids are the same.
+     */
+    routeId: shortPattern.exactOptional(),
   })
   .refine(
     (r) =>
@@ -480,15 +581,6 @@ const feedRealtime = z
     `every URL has ${API_KEY_SLOT} when apiKey is set, and none without it`,
   ) satisfies z.ZodType<CadenceConfig>;
 
-/** A regular expression whose first group is the short form of an id (packages/transit-core/src/plan/display.ts). */
-const shortPattern = z.string().refine((p) => {
-  try {
-    return new RegExp(`${p}|`).exec("")!.length > 1;
-  } catch {
-    return false;
-  }
-}, "expected a regular expression with a group");
-
 const feed = z.strictObject({
   id: slug,
   /** How the site names the feed, e.g. "BC Transit (Victoria)". */
@@ -497,12 +589,6 @@ const feed = z.strictObject({
   operator: slug,
   /** Must match the feed's agency_timezone, and the time zone of any rail network it runs on. */
   timezone: z.string().min(1),
-  /**
-   * Other zones its GTFS may name, taken as `timezone`: fetch-gtfs renames them in merged exports, and
-   * build-schedule refuses the feed unless the runtime's tzdata gives them `timezone`'s UTC offset on
-   * every date of the timetable.
-   */
-  equivalentTimezones: z.array(z.string().min(1)).min(1).exactOptional(),
   /**
    * Known facts about the time zone that the runtime's tzdata must agree with: the server refuses to
    * start otherwise (checkTimezoneData in time.ts).
@@ -524,6 +610,11 @@ const feed = z.strictObject({
       historyUrl: z.string().includes("{date}").exactOptional(),
       /** agency.txt's declared zone when the feed's service times use its configured timezone instead. */
       statedTimezone: z.string().min(1).exactOptional(),
+      /**
+       * For a feed published without feed_info.txt: fetch-gtfs writes one, its dates from the
+       * calendar and its version "<start>-<hash of its files>" (packages/data/src/gtfs-feed-info.ts).
+       */
+      feedInfo: z.literal("calendar").exactOptional(),
     }),
     z.strictObject({
       /**
@@ -548,6 +639,32 @@ const feed = z.strictObject({
   realtime: feedRealtime.exactOptional(),
   /** Its vessels' AIS positions, streamed by the server's leader (aisstream.io). */
   ais: feedAis.exactOptional(),
+  /**
+   * Rewrites of its stop names before a station's name is taken from them (plan/stations.ts →
+   * stationName), in order: for platforms named by direction or with notes, so they group into
+   * one station.
+   */
+  stationNames: z
+    .array(
+      z.strictObject({
+        match: z.string().refine((p) => {
+          try {
+            new RegExp(p);
+            return true;
+          } catch {
+            return false;
+          }
+        }, "expected a regular expression"),
+        replace: z.string(),
+      }),
+    )
+    .exactOptional(),
+  /**
+   * Its bus stops of the same name within this many metres are one stop (docs/DESIGN.md#twin-stops):
+   * for a feed that publishes a stop per sign, where each route at a stop has its own sign and code.
+   * One feature, drawn once, with every code on its card.
+   */
+  sameNameStopsM: z.number().positive().exactOptional(),
   /** Overrides of its operator's vehicle settings, for this system's buses (e.g. a fleet of double-deckers). */
   kinematics: kinematicsLayer.exactOptional(),
   /**
@@ -584,7 +701,7 @@ const bounds = z
   .refine(([w, s, e, n]) => w < e && s < n, "[west, south, east, north]");
 
 /**
- * A rail network: physical track and how trains run on it (packages/transit-core/DESIGN.md#rail-networks).
+ * A rail network: physical track and how trains run on it (docs/DESIGN.md#feeds-operators-and-rail-networks).
  * Feeds and networks are many to many: a feed can run on several networks, and a network carry
  * several feeds' trains.
  */
@@ -597,7 +714,20 @@ const network = z.strictObject({
   signalling: z.enum(["moving-block"]),
   /** Where its track is fetched from OpenStreetMap (pipelines/fetch-osm.ts). */
   bbox: bounds,
-  /** The feeds whose track-level routes (routes.json → kind "skytrain") run on it. */
+  /** How its track is tagged in OpenStreetMap (pipelines/fetch-osm.ts, import-osm.ts). */
+  osm: z.strictObject({
+    /**
+     * Its kind of rail in OSM: the `railway=` of its track, the `route=` of its route relations, and
+     * the `<kind>=yes` on its stop positions and platforms.
+     */
+    railway: z.enum(["subway", "light_rail"]),
+    /**
+     * Its lines' OSM route relations: a route key (routes.json) → a regular expression the
+     * relation's name starts with, ignoring case. Track a line's relations list is coloured as it.
+     */
+    lines: z.record(z.string().min(1), namePattern),
+  }),
+  /** The feeds whose track-level routes (routes.json → kind "track") run on it. */
   feeds: z
     .array(slug)
     .min(1)
@@ -761,6 +891,7 @@ export const CONFIG_SCHEMAS = {
   kinematics,
   operations,
   reconcile,
+  "osm-stops": osmStops,
   recording,
   routes,
   rt,

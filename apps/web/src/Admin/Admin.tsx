@@ -1,7 +1,6 @@
-// /admin (apps/web/README.md#admin): the server's status, the review queue for corrections, and the
-// feature registry's tools (Features.tsx). Disruptions drafted from TransLink alerts, and
-// observation sets, are edited here, previewed on the map as dispatch versions nobody else sees,
-// then confirmed (or discarded). Admins sign in with GitHub;
+// /admin (apps/web/README.md#admin): the server's status, observation sets (added, edited and
+// deleted here; each applies as soon as it's saved), and the feature registry's tools
+// (Features.tsx). Admins sign in with GitHub;
 // the server returns a bearer token in the URL fragment, kept in localStorage.
 
 import React from "react";
@@ -16,11 +15,9 @@ import {
   useCorrections,
   useSignOut,
 } from "./api.ts";
-import { DisruptionCard } from "./DisruptionCard.tsx";
 import { Features } from "./Features.tsx";
 import { NewCorrection } from "./NewCorrection.tsx";
 import { ObservationCard } from "./ObservationCard.tsx";
-import { isOpen } from "./Review.tsx";
 import { Status } from "./Status.tsx";
 import { button, card, errorText, primary } from "./styles.ts";
 
@@ -121,49 +118,13 @@ function Dashboard() {
       : null}
       {data ?
         <>
-          <Section title="Disruptions to review" empty="Nothing to review.">
-            {data.disruptions
-              .filter((d) => isOpen(d.state))
-              .map((d) => (
-                <DisruptionCard key={d.id} row={d} />
-              ))}
+          <Section title="Observations" empty="None yet.">
+            {data.observationSets.map((o) => (
+              <ObservationCard key={o.id} row={o} />
+            ))}
           </Section>
-          <Section title="Observations to review" empty="Nothing to review.">
-            {data.observationSets
-              .filter((o) => isOpen(o.state))
-              .map((o) => (
-                <ObservationCard key={o.id} row={o} />
-              ))}
-          </Section>
-          <NewCorrection />
+          <NewCorrection networks={data.networks} />
           <Features />
-          {data.unparsedAlerts.length ?
-            <Section title="SkyTrain alerts without a draft" empty="">
-              {data.unparsedAlerts.map((a) => (
-                <div key={a.id} className={card}>
-                  <p className="text-sm font-medium">
-                    {a.lines.join(", ")}: {a.header}
-                  </p>
-                  <p className="text-xs text-gray-600 dark:text-gray-400">
-                    Alert {a.id}: {a.reason}. Add a disruption by hand if it
-                    changes service.
-                  </p>
-                </div>
-              ))}
-            </Section>
-          : null}
-          <Section title="Confirmed and discarded" empty="None yet.">
-            {data.disruptions
-              .filter((d) => !isOpen(d.state))
-              .map((d) => (
-                <DisruptionCard key={d.id} row={d} />
-              ))}
-            {data.observationSets
-              .filter((o) => !isOpen(o.state))
-              .map((o) => (
-                <ObservationCard key={o.id} row={o} />
-              ))}
-          </Section>
         </>
       : null}
     </>

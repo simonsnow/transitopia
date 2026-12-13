@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   reconcile,
   routeName,
+  sharedStopMatch,
+  sharedExchangeMerges,
+  sharedStopMerges,
+  twinStopGroups,
+  type SharedStop,
   type Decisions,
   type FeedRecords,
   type FeedStop,
@@ -17,6 +22,9 @@ const settings = {
   disappearedNearM: 50,
   stationMatchM: 300,
   exchangeReplacedM: 250,
+  exchangeMatchM: 250,
+  sharedStopCodeM: 150,
+  sharedStopM: 10,
 };
 
 /** About 1 m of latitude, in degrees. */
@@ -67,13 +75,17 @@ class Registry {
         f.kind === "station" ? { ...f, feeds: feeds(f.id) } : { ...f },
       ),
       refs: [...latest.values()].map((r) => ({ ...r })),
+      shared: [],
     };
   }
 
   private readonly routeKey: "name" | "route_id" | undefined;
+  /** feed.json → sameNameStopsM (docs/DESIGN.md#twin-stops). */
+  sameNameStopsM: number | undefined;
 
-  constructor(routeKey?: "name" | "route_id") {
+  constructor(routeKey?: "name" | "route_id", sameNameStopsM?: number) {
     this.routeKey = routeKey;
+    this.sameNameStopsM = sameNameStopsM;
   }
 
   run(seq: number, records: FeedRecords): Decisions {
@@ -81,6 +93,7 @@ class Registry {
       feed: "f",
       operator: "op",
       routeKey: this.routeKey,
+      sameNameStopsM: this.sameNameStopsM,
       seq,
       prevSeq: this.prev,
       records,
@@ -110,6 +123,12 @@ class Registry {
     for (const r of d.insertRefs)
       this.refs.push({ ...r, rowId: this.refs.length + 1 });
     this.flags.push(...d.flags);
+    // As mergeInto: the refs move, the feature redirects.
+    for (const m of d.merge) {
+      this.features.get(m.from)!.status = "merged";
+      for (const r of this.refs)
+        if (r.featureId === m.from) r.featureId = m.into;
+    }
     this.prev = seq;
     return d;
   }
@@ -207,6 +226,7 @@ describe("reconcile", () => {
       extendRefs: [],
       insertRefs: [],
       reactivate: [],
+      merge: [],
       flags: [],
     });
   });
@@ -422,5 +442,332 @@ describe("routeName", () => {
     expect(routeName({ id: "1", shortName: "", longName: "Expo Line" })).toBe(
       "Expo Line",
     );
+  });
+});
+
+describe("shared stops (docs/DESIGN.md#shared-stops)", () => {
+  const at = (
+    id: string,
+    name: string,
+    lat: number,
+    feeds: SharedStop["feeds"],
+  ): SharedStop => ({ id, name, lon: -123, lat: 49 + lat * M, feeds });
+  const tl = (code: string) => ({
+    feed: "translink",
+    operator: "translink",
+    code,
+  });
+  const fv = (code: string) => ({
+    feed: "bc-transit-fraser-valley",
+    operator: "bc-transit",
+    code,
+  });
+  const vic = (code: string) => ({
+    feed: "bc-transit-victoria",
+    operator: "bc-transit",
+    code,
+  });
+
+  it("matches another operator's stop within sharedStopM, unless their bay numbers differ", () => {
+    const a = at("a", "Mission City Station @ Bay 1", 0, [tl("60979")]);
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Mission City Stn Bay 1", 4, [fv("120092")]),
+        settings,
+      ),
+    ).toBe("near");
+    // Not a bay at all: the same stop.
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Gatineau Pl at Lougheed Stn", 5, [fv("1")]),
+        settings,
+      ),
+    ).toBe("near");
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Mission City Stn Bay 2", 4, [fv("120093")]),
+        settings,
+      ),
+    ).toBeUndefined();
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Mission City Stn Bay 1", 15, [fv("120092")]),
+        settings,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("matches the same operator's stop only by its stop code, within sharedStopCodeM", () => {
+    const a = at("a", "Douglas & Pandora", 0, [
+      {
+        feed: "bc-transit-vancouver-island",
+        operator: "bc-transit",
+        code: "100076",
+      },
+    ]);
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Douglas St at Pandora Ave", 60, [vic("100076")]),
+        settings,
+      ),
+    ).toBe("code");
+    // Another of its codes is another stop, however close.
+    expect(
+      sharedStopMatch(
+        a,
+        at("b", "Douglas St at Pandora Ave", 1, [vic("100082")]),
+        settings,
+      ),
+    ).toBeUndefined();
+    // A placeholder code far away.
+    expect(
+      sharedStopMatch(a, at("b", "Garage", 2000, [vic("100076")]), settings),
+    ).toBeUndefined();
+    // Never two stops of one feed.
+    expect(
+      sharedStopMatch(
+        at("a", "X", 0, [vic("1")]),
+        at("b", "X", 0, [vic("1")]),
+        settings,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("plans merges into the first-listed stop, never joining two stops of one feed", () => {
+    const merges = sharedStopMerges(
+      [
+        at("old", "Carvolth Exchange @ Bay 1", 0, [tl("61709")]),
+        at("new", "Carvolth Exch Bay 1", 7, [fv("120054")]),
+        // Also near the TransLink stop, but the group has a Fraser Valley stop already.
+        at("other", "Carvolth Exch Bay 1", 3, [fv("120055")]),
+        at("far", "Somewhere else", 5000, [fv("1")]),
+      ],
+      settings,
+    );
+    expect(merges).toEqual([
+      { from: "other", into: "old", match: "near", m: 3 },
+    ]);
+  });
+
+  it("gives a new stop the feature of another feed's stop it's the same as", () => {
+    const shared = at("st-tl", "Carvolth Exchange @ Bay 1", 0, [tl("61709")]);
+    const d = reconcile({
+      feed: "bc-transit-fraser-valley",
+      operator: "bc-transit",
+      seq: 5,
+      records: {
+        stops: [
+          stop("120054", "Carvolth Exch Bay 1", 4, { code: "120054" }),
+          stop("120055", "Carvolth Exch Bay 2", 40, { code: "120055" }),
+        ],
+        routes: [],
+      },
+      snapshot: {
+        features: [
+          {
+            id: "st-tl",
+            kind: "stop",
+            name: shared.name,
+            lon: shared.lon,
+            lat: shared.lat,
+            parentId: "ex-tl",
+            status: "active",
+            feedId: "translink",
+          },
+          {
+            id: "ex-tl",
+            kind: "exchange",
+            name: "Carvolth Exchange",
+            lon: -123,
+            lat: 49,
+            status: "active",
+            feedId: "translink",
+          },
+        ],
+        refs: [],
+        shared: [shared],
+      },
+      settings,
+      mint: (kind) => `${kind}-new`,
+    });
+    // Its refs go to the TransLink stop, whose name and position stay TransLink's.
+    expect(d.insertRefs.filter((r) => r.value === "120054")).toEqual([
+      expect.objectContaining({ featureId: "st-tl", scheme: "gtfs-stop" }),
+      expect.objectContaining({ featureId: "st-tl", scheme: "stop" }),
+    ]);
+    expect(d.update.find((u) => u.id === "st-tl")).toBeUndefined();
+    // Bay 2 joins the exchange its group's existing stop is in; the exchange keeps TransLink's name.
+    expect(d.mint).toEqual([
+      expect.objectContaining({
+        kind: "stop",
+        name: "Carvolth Exch Bay 2",
+        parentId: "ex-tl",
+      }),
+    ]);
+    expect(d.update.find((u) => u.id === "ex-tl")).toBeUndefined();
+    expect(d.flags).toEqual([
+      expect.objectContaining({ featureId: "st-tl", reason: "shared-stop" }),
+    ]);
+  });
+
+  it("puts a feed's new bays in another feed's exchange of the same name, without an exchange-replaced flag", () => {
+    const d = reconcile({
+      feed: "bc-transit-okanagan-shuswap",
+      operator: "bc-transit",
+      seq: 5,
+      records: {
+        stops: [
+          stop("140213", "Westbank Exch", 0, { code: "140213" }),
+          stop("103606", "Westbank Exch", 150, { code: "103606" }),
+        ],
+        routes: [],
+      },
+      snapshot: {
+        features: [
+          {
+            id: "ex-kelowna",
+            kind: "exchange",
+            name: "Westbank Exchange",
+            lon: -123,
+            lat: 49 + 60 * M,
+            status: "active",
+            feedId: "bc-transit-kelowna",
+          },
+        ],
+        refs: [],
+        shared: [],
+      },
+      settings,
+      mint: (kind) => `${kind}-${Math.random()}`,
+    });
+    expect(d.mint.map((m) => [m.kind, m.parentId])).toEqual([
+      ["stop", "ex-kelowna"],
+      ["stop", "ex-kelowna"],
+    ]);
+    expect(d.update.find((u) => u.id === "ex-kelowna")).toBeUndefined();
+    expect(d.flags).toEqual([]);
+  });
+
+  it("plans merges of exchanges of the same name with stops from different feeds", () => {
+    const ex = (
+      id: string,
+      lat: number,
+      feeds: string[],
+      stops: number,
+      name = "Westbank Exchange",
+    ) => ({ id, name, lon: -123, lat: 49 + lat * M, feeds, stops });
+    expect(
+      sharedExchangeMerges(
+        [
+          ex("ex-os", 23, ["bc-transit-okanagan-shuswap"], 2),
+          ex("ex-kel", 0, ["bc-transit-kelowna"], 4),
+          // Another of Kelowna's: the operator's, or an admin's, to tell apart.
+          ex("ex-kel2", 30, ["bc-transit-kelowna"], 1),
+          ex("ex-far", 1000, ["bc-transit-vancouver-island"], 3),
+          ex("ex-other", 10, ["bc-transit-victoria"], 3, "UBCO Exchange"),
+          ex("ex-empty", 5, [], 0),
+        ],
+        settings,
+      ),
+    ).toEqual([{ from: "ex-os", into: "ex-kel", m: 23 }]);
+  });
+});
+
+describe("twin stops (docs/DESIGN.md#twin-stops)", () => {
+  // Calgary's NB Ogden Rd @ 34 Av SE: a sign for the 302 (5864) and one for the 24 (9941), 3 m apart;
+  // EB Ogden Rd @ 34 Av SE (5838) is round the corner.
+  const ogden = (): FeedRecords => ({
+    stops: [
+      stop("5864", "NB Ogden RD @ 34 AV SE", 0, { code: "5864" }),
+      stop("9941", "NB Ogden RD @ 34 AV SE", 3, { code: "9941" }),
+      stop("5838", "EB Ogden RD @ 34 AV SE", 12, { code: "5838" }),
+    ],
+    routes: [],
+  });
+
+  it("groups stops of one name within the distance, every pair of a group", () => {
+    const s = (id: string, name: string, lat: number) => ({
+      id,
+      name,
+      lon: -123,
+      lat: 49 + lat * M,
+    });
+    // Signs every 6 m along a block: the nearest pair joins, the third is 12 m from one of them.
+    expect(
+      twinStopGroups(
+        [
+          s("a", "EB 5 AV SW @ 6 ST SW", 0),
+          s("b", "EB 5 AV SW @ 6 ST SW", 6),
+          s("c", "EB 5 AV SW @ 6 ST SW", 12.5),
+          s("d", "eb 5 av sw @ 6 st sw", 0.5),
+          s("e", "WB 5 AV SW @ 6 ST SW", 1),
+        ],
+        8,
+      ).map((g) => g.map((x) => x.id)),
+    ).toEqual([["a", "b", "d"]]);
+  });
+
+  it("mints one feature for a feed's twins, with both stops' refs", () => {
+    const reg = new Registry(undefined, 8);
+    const d = reg.run(1, ogden());
+    expect(d.mint.map((m) => m.kind)).toEqual(["stop", "stop"]);
+    const f = reg.at("gtfs-stop", "5864", 1)!;
+    expect(reg.at("gtfs-stop", "9941", 1)).toBe(f);
+    expect(reg.at("stop", "9941", 1)).toBe(f);
+    expect(reg.at("gtfs-stop", "5838", 1)).not.toBe(f);
+    // Without the setting, every stop is its own.
+    expect(new Registry().run(1, ogden()).mint).toHaveLength(3);
+  });
+
+  it("carries twins on without minting, moving or flagging anything", () => {
+    const reg = new Registry(undefined, 8);
+    reg.run(1, ogden());
+    const d = reg.run(2, ogden());
+    expect(d.mint).toEqual([]);
+    expect(d.update).toEqual([]);
+    expect(d.insertRefs).toEqual([]);
+    expect(d.merge).toEqual([]);
+    expect(d.flags).toEqual([]);
+  });
+
+  it("gives a new sign its twin's feature", () => {
+    const reg = new Registry(undefined, 8);
+    const v1 = ogden();
+    v1.stops = v1.stops.filter((s) => s.id !== "9941");
+    reg.run(1, v1);
+    const f = reg.at("gtfs-stop", "5864", 1)!;
+    const d = reg.run(2, ogden());
+    expect(d.mint).toEqual([]);
+    expect(reg.at("gtfs-stop", "9941", 2)).toBe(f);
+  });
+
+  it("merges twins minted apart into the first stop's feature", () => {
+    const reg = new Registry();
+    reg.run(1, ogden());
+    const a = reg.at("gtfs-stop", "5864", 1)!;
+    const b = reg.at("gtfs-stop", "9941", 1)!;
+    reg.sameNameStopsM = 8;
+    const d = reg.run(2, ogden());
+    expect(d.mint).toEqual([]);
+    expect(d.merge).toEqual([{ from: b.id, into: a.id }]);
+    expect(reg.at("gtfs-stop", "9941", 2)).toBe(a);
+    expect(reg.run(3, ogden()).merge).toEqual([]);
+  });
+
+  it("never joins rail platforms of one name", () => {
+    const reg = new Registry(undefined, 8);
+    const d = reg.run(1, {
+      stops: [
+        stop("1", "Anderson Station", 0, { nonBus: true }),
+        stop("2", "Anderson Station", 3, { nonBus: true }),
+      ],
+      routes: [],
+    });
+    expect(d.mint.filter((m) => m.kind === "stop")).toHaveLength(2);
   });
 });

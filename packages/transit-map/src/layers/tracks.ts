@@ -99,19 +99,20 @@ export async function loadPlatforms(
   }
 }
 
-/** Mark SkyTrain line pieces (feature ids in the plan's tiles) as on a combined route's stretch, or not. */
+/**
+ * Mark line pieces (feature ids in the plan's tiles: SkyTrain's in `rail-lines`, by default, or
+ * other trains' shape pieces in `routes`) as on a combined route's stretch, or not.
+ */
 export function setRailFocus(
   map: MlMap,
   ids: FeedIds,
   pieces: Iterable<number>,
   focus: boolean,
+  sourceLayer: string = PLAN_TILE_LAYERS.railLines,
 ): void {
   if (!map.getSource(ids.lines)) return;
   for (const id of pieces)
-    map.setFeatureState(
-      { source: ids.lines, sourceLayer: PLAN_TILE_LAYERS.railLines, id },
-      { focus },
-    );
+    map.setFeatureState({ source: ids.lines, sourceLayer, id }, { focus });
 }
 
 /** SkyTrain's layers, drawn from the plan's tiles (none there for a feed without track-level rail). */
@@ -123,7 +124,7 @@ export function addTrackLayers(
 ): void {
   const L = ids.layer;
   // Only a plan with track-level SkyTrain has track in its tiles.
-  if (!plan.routes.some((r) => r.kind === "skytrain")) return;
+  if (!plan.routes.some((r) => r.kind === "track")) return;
   if (map.getLayer(L("rail-centre"))) return;
   const dark = theme === "dark";
   const yard = dark ? "#5b636d" : "#a9b0b8";

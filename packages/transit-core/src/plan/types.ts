@@ -1,13 +1,13 @@
 // The service plan: the compact, per-feed-version schedule produced by pipelines/build-schedule.ts and
 // consumed by the browser. See packages/transit-core/DESIGN.md#timetables.
 
-import type { ServiceDate } from "../time.ts";
+import { addDays, type ServiceDate } from "../time.ts";
 import type { ServiceCalendar } from "../gtfs/calendar.ts";
 import type { LonLat } from "../geo.ts";
 import type { RouteStops } from "../schedule/stops.ts";
 
-export type RouteKind = "skytrain" | "shape" | "bus";
-export type RouteMode = "skytrain" | "ferry" | "rail" | "bus";
+export type RouteKind = "track" | "shape" | "bus";
+export type RouteMode = "skytrain" | "light-rail" | "ferry" | "rail" | "bus";
 
 export interface PlanRoute {
   /**
@@ -26,6 +26,12 @@ export interface PlanRoute {
   label: string;
   /** false: a line only, no vehicles (routes.json → vehicles; on-demand service). */
   vehicles?: false | undefined;
+  /**
+   * What riders know the service as: routes.json → serviceName (the SeaBus, run by TransLink), else
+   * its operator (Hullo; `ServicePlan.agency`). Published only where routes.json sets it:
+   * `decodeCore` fills in the operator.
+   */
+  serviceName?: string | undefined;
   kind: RouteKind;
   mode: RouteMode;
   /**
@@ -44,7 +50,6 @@ export interface PlanRoute {
   mergedGtfsRouteIds?: string[] | undefined;
   /**
    * Dataset registry id of the feed it comes from (@transitopia/shared/datasets.ts), for credits.
-   * Absent in plans built before it: hosts pass a default (TransitEngineOptions.dataset).
    */
   dataset?: string | undefined;
   /**
@@ -69,6 +74,11 @@ export function routeShortName(
   return r.shortName ?? r.key;
 }
 
+/** A train line (SkyTrain, light rail, commuter rail), as alerts and stations treat it: any rail mode. */
+export function isTrainLine(r: Pick<PlanRoute, "mode">): boolean {
+  return r.mode === "skytrain" || r.mode === "light-rail" || r.mode === "rail";
+}
+
 /** Every GTFS route a route is drawn for: its own and any merged into it. */
 export function gtfsRouteIds(
   r: Pick<PlanRoute, "gtfsRouteId" | "mergedGtfsRouteIds">,
@@ -81,12 +91,21 @@ export interface PlanStop {
   name: string;
   lon: number;
   lat: number;
-  /** GTFS stop_code: the number on the stop's sign ("50123"). Absent in plans built before it. */
+  /** GTFS stop_code: the number on the stop's sign ("50123"), where the feed gives one. */
   code?: string;
   /** Parent station stop_id, for platforms. */
   parent?: string;
-  /** GTFS platform_code, else the platform parsed from the name: "2" for "… @ Platform 2". */
+  /**
+   * GTFS platform_code, else the platform parsed from the name: "2" for "… @ Platform 2", else for
+   * a bay whose name has no number, its OpenStreetMap node's ("A" for "Downtown Exchange A",
+   * docs/DESIGN.md#osm-bus-stops).
+   */
   platform?: string;
+  /**
+   * GTFS stop_timezone (its parent station's for a platform), only where it isn't the feed's zone
+   * (plan.timezone): the local time at the stop, for display. Its times still count in the feed's.
+   */
+  timezone?: string;
 }
 
 /** A bus exchange, or a station's bus bays. */
@@ -111,6 +130,12 @@ export interface PlanStation {
   lon: number;
   lat: number;
   routes: string[];
+  /**
+   * Its platforms that have no GTFS parent station, grouped into it by name (Calgary's "NB Anderson
+   * CTrain Station" and "SB Anderson CTrain Station": feed.json → stationNames), by stop id.
+   * Absent where every platform has a parent (`PlanStop.parent`): `stationKeys` covers both.
+   */
+  stops?: string[] | undefined;
 }
 
 /** A distinct (shape, stop sequence) combination shared by many trips. */
@@ -274,7 +299,7 @@ export function patternStarts(
 ): Record<string, number[]>[] {
   if (plan.patterns.every((p) => p.starts))
     return plan.patterns.map((p) => p.starts!);
-  // Per trips array: scenarios and disruptions replace a plan's trips with a new one.
+  // Per trips array: a plan's trips can be replaced with a new array (withServiceTrips).
   const cached = startsOfTrips.get(plan.trips);
   if (cached?.length === plan.patterns.length) return cached;
   const out = plan.patterns.map((): Record<string, number[]> => ({}));
@@ -420,8 +445,6 @@ export interface FeedManifestEntry {
   /** The plan (relative to the data root): feedDataPath(feed, version, "plan.json"). */
   path: string;
   builtAt: string;
-  /** Movements index (relative to the data root), where a scenario has its own; default beside the plan. */
-  movements?: string;
 }
 
 /** [west, south, east, north], degrees. */
@@ -491,7 +514,7 @@ export function feedDataPath(
   return parts.join("/");
 }
 
-/** Where a rail network's published files live (infra, dispatch, scenarios), relative to the data root. */
+/** Where a rail network's published files live (infra, dispatch), relative to the data root. */
 export function networkDataPath(network: string, file?: string): string {
   return [
     "data",
@@ -506,8 +529,18 @@ export function feedForDate(
   manifest: FeedManifest,
   date: ServiceDate,
 ): FeedManifestEntry | undefined {
-  let best: FeedManifestEntry | undefined;
-  for (const f of manifest.feeds) {
+  return newestCovering(manifest.feeds, date);
+}
+
+/** A feed version's validity range, as feedForDate compares versions. */
+type VersionRange = Pick<FeedManifestEntry, "version" | "start" | "end">;
+
+function newestCovering<T extends VersionRange>(
+  feeds: readonly T[],
+  date: ServiceDate,
+): T | undefined {
+  let best: T | undefined;
+  for (const f of feeds) {
     if (date < f.start || date > f.end) continue;
     if (
       !best
@@ -517,6 +550,21 @@ export function feedForDate(
       best = f;
   }
   return best;
+}
+
+/**
+ * The versions feedForDate never picks: a newer version covers every date of their range (TransLink
+ * publishes a new feed every week with the same range). They're left out of the manifest and not
+ * built (pipelines/build-schedule.ts).
+ */
+export function shadowedVersions<T extends VersionRange>(
+  feeds: readonly T[],
+): T[] {
+  return feeds.filter((f) => {
+    for (let d = f.start; d <= f.end; d = addDays(d, 1))
+      if (newestCovering(feeds, d) === f) return false;
+    return true;
+  });
 }
 
 /** Union of all feed ranges, for bounding the date picker. */

@@ -10,9 +10,10 @@ describe("startingView", () => {
   });
 
   it("opens on the view a point is in", () => {
-    // Downtown Kelowna, Victoria's inner harbour.
+    // Downtown Kelowna, Victoria's inner harbour, and Calgary.
     expect(startingView([-119.49, 49.89]).name).toBe("Central Okanagan");
     expect(startingView([-123.37, 48.42]).name).toBe("Greater Victoria");
+    expect(startingView([-114.07, 51.05]).name).toBe("Calgary");
   });
 
   it("opens on the nearest view within reach", () => {
@@ -21,8 +22,7 @@ describe("startingView", () => {
   });
 
   it("falls back to the first view when nothing is near", () => {
-    // Calgary, and Toronto (where some mobile carriers' addresses locate).
-    expect(startingView([-114.07, 51.05])).toBe(VIEWS[0]);
+    // Toronto, where some mobile carriers' addresses locate.
     expect(startingView([-79.38, 43.65])).toBe(VIEWS[0]);
   });
 });

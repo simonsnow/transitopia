@@ -8,7 +8,15 @@ import { existsSync } from "node:fs";
 import { sql } from "kysely";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { feedPaths, VAR_DIR } from "@transitopia/data/paths.ts";
+import {
+  feedPaths,
+  readOsmBusStops,
+  VAR_DIR,
+} from "@transitopia/data/paths.ts";
+import type {
+  OsmBusStop,
+  OsmStopSettings,
+} from "@transitopia/transit-core/features/osm-stops.ts";
 import { readFeedRecords } from "@transitopia/data/gtfs-features.ts";
 import type { Db } from "@transitopia/db/connect.ts";
 import type { FeedInfo } from "@transitopia/transit-core/config.ts";
@@ -21,8 +29,11 @@ import { run } from "@transitopia/data/exec.ts";
 import {
   applyDecisions,
   idMinter,
+  linkOsmStops,
   loadSnapshot,
   lockRegistry,
+  mergeSharedExchanges,
+  mergeSharedStops,
   type ApplyResult,
 } from "./registry.ts";
 
@@ -34,8 +45,14 @@ export interface ReconciledVersion extends ApplyResult {
 
 export async function reconcileFeeds(opts: {
   db: Db;
-  feeds: Pick<FeedInfo, "id" | "operator">[];
+  /** Each feed's settings reconciliation reads (`reconcileVersion`). */
+  feeds: Pick<
+    FeedInfo,
+    "id" | "operator" | "routeKey" | "stationNames" | "sameNameStopsM"
+  >[];
   settings: ReconcileSettings;
+  /** Matching stops to OSM's bus stops, for their osm-node refs. */
+  osmStops: OsmStopSettings;
   /** Where archived zips are (ARCHIVE_REMOTE), for versions no longer on disk. */
   archiveRemote?: string | undefined;
   /**
@@ -110,7 +127,7 @@ export async function reconcileFeeds(opts: {
         prevSeq = v.seq;
         out.push({ feed: feed.id, version: v.version, seq: v.seq, ...result });
         log(
-          `features: ${feed.id} ${v.version}: ${result.minted} minted, ${result.updated} updated, ${result.refsExtended} refs carried on, ${result.refsAdded} added, ${result.reactivated} reactivated, ${result.flagged} flagged (${Date.now() - t0} ms)`,
+          `features: ${feed.id} ${v.version}: ${result.minted} minted, ${result.merged ? `${result.merged} twins merged, ` : ""}${result.updated} updated, ${result.refsExtended} refs carried on, ${result.refsAdded} added, ${result.reactivated} reactivated, ${result.flagged} flagged (${Date.now() - t0} ms)`,
         );
       } finally {
         await zip.cleanup();
@@ -121,6 +138,41 @@ export async function reconcileFeeds(opts: {
   // statistics, or the statistics views join as if the tables were empty.
   if (out.some((r) => r.minted || r.refsAdded))
     await sql`analyze features, feature_refs`.execute(db);
+  // Stops and exchanges several feeds serve that were minted apart (docs/DESIGN.md#shared-stops):
+  // new versions match them as they come, but one minted before its twin in another feed was, or
+  // before the rule existed, is only found here.
+  // Exchanges first, so stops at an exchange minted twice end up in one, not flagged apart.
+  const { exchanges, merges } = await db.transaction().execute(async (tx) => {
+    await lockRegistry(tx);
+    return {
+      exchanges: await mergeSharedExchanges(tx, settings),
+      merges: await mergeSharedStops(tx, settings),
+    };
+  });
+  for (const m of exchanges)
+    log(
+      `features: merged exchange ${m.from} into ${m.into}, the same exchange in another feed (${m.m} m)`,
+    );
+  for (const m of merges)
+    log(
+      `features: merged ${m.from} into ${m.into}, the same stop in another feed (${m.match === "code" ? "same stop code" : "nearby"}, ${m.m} m)`,
+    );
+  // Each stop's OSM node (docs/DESIGN.md#osm-bus-stops), from the bus stops fetched with the feed's
+  // roads; after the merges, so twins in two feeds have become one feature that can have it.
+  const osm = new Map<string, OsmBusStop[]>();
+  for (const f of opts.feeds) {
+    const stops = await readOsmBusStops(f.id);
+    if (stops) osm.set(f.id, stops);
+  }
+  if (osm.size) {
+    const r = await db.transaction().execute(async (tx) => {
+      await lockRegistry(tx);
+      return linkOsmStops(tx, osm, opts.osmStops);
+    });
+    log(
+      `features: OSM bus stops of ${osm.size} feeds: ${r.added} osm-node refs added, ${r.removed} removed, ${r.ambiguous} nodes matching several stops left out`,
+    );
+  }
   return out;
 }
 
@@ -128,7 +180,10 @@ export async function reconcileFeeds(opts: {
 export async function reconcileVersion(
   db: Db,
   v: {
-    feed: Pick<FeedInfo, "id" | "operator" | "routeKey">;
+    feed: Pick<
+      FeedInfo,
+      "id" | "operator" | "routeKey" | "stationNames" | "sameNameStopsM"
+    >;
     version: string;
     seq: number;
     prevSeq: number | undefined;
@@ -142,6 +197,8 @@ export async function reconcileVersion(
       feed: v.feed.id,
       operator: v.feed.operator,
       routeKey: v.feed.routeKey,
+      stationNames: v.feed.stationNames,
+      sameNameStopsM: v.feed.sameNameStopsM,
       seq: v.seq,
       prevSeq: v.prevSeq,
       records: v.records,
