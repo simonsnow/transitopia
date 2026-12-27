@@ -28,6 +28,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import {
   feedInfoFromCalendar,
+  hasFeedInfo,
   writeWithFeedInfo,
 } from "@transitopia/data/gtfs-feed-info.ts";
 import { mergeGtfs } from "@transitopia/data/gtfs-merge.ts";
@@ -56,12 +57,15 @@ export interface FetchedFeed {
   isNew: boolean;
 }
 
-/** Download one GTFS zip to `dest`, refusing one without routes (BC Transit answers an unknown export with an empty feed). */
+/**
+ * Download one GTFS zip to `dest`, refusing one without routes (BC Transit answers an unknown export
+ * with an empty feed). Returns when it was published: its Last-Modified, or now without one.
+ */
 async function download(
   feed: FeedInfo,
   url: string,
   dest: string,
-): Promise<void> {
+): Promise<Date> {
   log(`${feed.id}: downloading ${url}`);
   const res = await fetch(url, {
     headers: { "User-Agent": "Transitopia (+https://www.transitopia.org)" },
@@ -74,10 +78,15 @@ async function download(
   );
   if (!(await readCsvAll(dest, "routes.txt")).length)
     throw new Error(`${feed.id}: ${url} has no routes`);
+  const modified = new Date(res.headers.get("last-modified") ?? NaN);
+  return Number.isNaN(modified.getTime()) ? new Date() : modified;
 }
 
-/** The feed's latest GTFS at `dest`: downloaded, or each export it merges downloaded and merged. */
-async function latest(feed: FeedInfo, dest: string): Promise<void> {
+/**
+ * The feed's latest GTFS at `dest`: downloaded, or each export it merges downloaded and merged.
+ * Returns when it was published, for a single download.
+ */
+async function latest(feed: FeedInfo, dest: string): Promise<Date | undefined> {
   if ("dir" in feed.static) {
     const dir = join(feedPaths(feed.id).dir, feed.static.dir);
     const names = (await readdir(dir)).filter((n) => n.endsWith(".txt")).sort();
@@ -89,7 +98,7 @@ async function latest(feed: FeedInfo, dest: string): Promise<void> {
       ];
     log(`${feed.id}: zipping ${names.length} files from ${dir}`);
     await writeFile(dest, zipSync(files));
-    return;
+    return undefined;
   }
   if ("url" in feed.static) return download(feed, feed.static.url, dest);
   const parts = feed.static.merge.map((_, i) =>
@@ -106,6 +115,7 @@ async function latest(feed: FeedInfo, dest: string): Promise<void> {
   } finally {
     for (const p of parts) await rm(p, { force: true });
   }
+  return undefined;
 }
 
 export async function fetchGtfs(
@@ -115,12 +125,27 @@ export async function fetchGtfs(
   const raw = feedPaths(feed.id).raw;
   await mkdir(raw, { recursive: true });
   const tmp = join(raw, `download-${process.pid}.zip`);
-  await (url ? download(feed, url, tmp) : latest(feed, tmp));
 
   try {
-    if ("feedInfo" in feed.static && feed.static.feedInfo === "calendar") {
+    const published = await (url ?
+      download(feed, url, tmp)
+    : latest(feed, tmp));
+    const feedInfo =
+      "feedInfo" in feed.static ? feed.static.feedInfo : undefined;
+    const writeInfo =
+      feedInfo === "calendar"
+      || (feedInfo === "if-missing" && !(await hasFeedInfo(tmp)));
+    if (writeInfo) {
       const withInfo = tmp.replace(/\.zip$/, "-info.zip");
-      await writeWithFeedInfo(tmp, withInfo, await feedInfoFromCalendar(tmp));
+      const row = await feedInfoFromCalendar(
+        tmp,
+        feedInfo === "if-missing" ? published : undefined,
+      );
+      if (feedInfo === "if-missing")
+        log(
+          `${feed.id}: no feed_info.txt; versioned as ${row.feed_version} (${row.feed_start_date} → ${row.feed_end_date})`,
+        );
+      await writeWithFeedInfo(tmp, withInfo, row);
       await rename(withInfo, tmp);
     }
     const [info] = await readCsvAll(tmp, "feed_info.txt");
