@@ -34,8 +34,7 @@ R2 bucket names are per account, so a copy can keep `transitopia-maps`, `transit
    | `VITE_SITE_URL` | `https://transit.simonsnow.ca` |
    | `VITE_TRANSIT_API` | `https://transit-api.simonsnow.ca/` |
    | `VITE_TRANSIT_DATA` | `https://transit-data.simonsnow.ca/` |
-   | `VITE_BASEMAP_TILES` | `https://transit-tiles.simonsnow.ca/protomaps-bc.json` |
-   | `VITE_CYCLING_MAP_TILES_CDN` | `https://transit-tiles.simonsnow.ca/transitopia-cycling-british-columbia.json` |
+   | `VITE_BASEMAP_TILES` | `https://transit-tiles.simonsnow.ca/protomaps.json` |
    | `VITE_TRANSIT_OVERVIEW_TILES_CDN` | `https://transit-tiles.simonsnow.ca/` |
 
 ## 2. GitHub: tiles and deploys
@@ -46,7 +45,7 @@ In the fork's Settings → Secrets and variables → Actions:
 - **Secrets for deploys** ([api-server-setup.md, step 12](api-server-setup.md#12-automatic-deploys)): `DEPLOY_HOST` (the VM's address), `DEPLOY_USER`, `DEPLOY_SSH_KEY`, `DEPLOY_KNOWN_HOSTS`. GitHub's runners deploy over SSH, so the VM's SSH port must be reachable from the internet (key-only, [api-server-setup.md, step 4](api-server-setup.md#4-key-only-ssh)); the tunnel carries HTTP only.
 - **Variable** `DEPLOY_COMPOSE_ARGS` = `-f infra/compose.yml -f infra/compose.tunnel.yml`, so deploys keep the tunnel's setup.
 
-Forks start with scheduled workflows off: enable Actions, then run **Build Basemap** and **Build Cycling Map** once by hand (Actions → the workflow → Run workflow). They upload `protomaps-bc.pmtiles` (about 2 GB) and the cycling tiles to `transitopia-maps`, and rerun weekly and daily from `main`.
+Forks start with scheduled workflows off: enable Actions, then run **Build Basemap** and **Build Cycling Map** once by hand (Actions → the workflow → Run workflow). They upload the basemap, `protomaps.pmtiles` (about 3.3 GB: British Columbia, Alberta and Washington), to `transitopia-maps` and the cycling map's OSM file to `transitopia-data`, and rerun weekly and daily from `main`.
 
 ## 3. The VM
 
