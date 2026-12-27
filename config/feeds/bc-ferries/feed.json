@@ -26,7 +26,7 @@
     "feedVersion": "^UTC: (\\S+)"
   },
   "ais": {
-    "$comment": "Live vessel positions from aisstream.io (packages/transit-core/DESIGN.md#seabus-ais, as for SeaBus): the server's leader keeps one WebSocket open for these vessels, records them to var/ais-history/bc-ferries/, and the browser matches each fix to the sailing on any route it fits best (packages/transit-core/src/ais/match.ts), anchoring the timetable. BC Ferries doesn't own its ships' AIS broadcasts; no BC Ferries data or marks are used for this (DATA-LICENSES.md).",
+    "$comment": "Live vessel positions from Open Waters (packages/transit-core/DESIGN.md#seabus-ais, as for SeaBus): the server's leader keeps one WebSocket open for these vessels, records them to var/ais-history/bc-ferries/, and the browser matches each fix to the sailing on any route it fits best (packages/transit-core/src/ais/match.ts), anchoring the timetable. BC Ferries doesn't own its ships' AIS broadcasts; no BC Ferries data or marks are used for this (DATA-LICENSES.md).",
     "$routes": "Every route in the feed: vessels move between routes, so a fix may match any of them.",
     "routes": ["tsawwassen-swartz-bay", "horseshoe-bay-departure-bay", "tsawwassen-duke-point", "horseshoe-bay-langdale", "alliford-bay-skidegate-moresby-island-graham-island", "bowen-island-vancouver-snug-cove-horseshoe-bay", "brentwood-bay-mill-bay-saanich-peninsula-vancouver-island", "campbell-river-quadra-island-quathiaski-cove", "chemainus-thetis-island-penelakut-island", "comox-powell-river-little-river-westview", "denman-island-hornby-island-gravelly-bay-shingle-spit", "haida-gwaii-prince-rupert-skidegate", "inside-passage", "langdale-to-gambier-island-keats-island", "nanaimo-harbour-gabriola-island-vancouver-island-descanso-bay", "port-mcneill-alert-bay-sointula-vancouver-island-cormorant-island-malcolm-island", "powell-river-texada-island-westview-blubber-bay", "quadra-island-cortes-island-heriot-bay-whaletown", "salt-spring-island-vesuvius-bay-crofton", "salt-spring-island-victoria-fulford-harbour-swartz-bay", "sechelt-powell-river-earls-cove-saltery-bay", "southern-gulf-islands", "vancouver-island-denman-island-buckley-bay-denman-west"],
     "$vessels": "MMSIs and names as heard on aisstream.io over the BC coast for 30 minutes on 2026-10-28 from 17:10 (pipelines/discover-ais.ts --match on BC Ferries' vessel names; workboats with similar names left out). Vessels not heard then (Bowen Queen, Mayne Queen, Quadra Queen II, Powell River Queen, Malaspina Sky, Baynes Sound Connector, Kahloke, Kwuna, Nimpkish, Tachek, Northern Sea Wolf, Island Aurora, Island Discovery, Queen of Chilliwack, Salish Orca, Quinsam) aren't listed yet; their sailings stay timetable estimates. Northern Expedition and Queen of Surrey sent only static data, no positions (config/feeds/bc-ferries/OPEN-QUESTIONS.md #1).",
@@ -59,7 +59,7 @@
       { "mmsi": "316001268", "name": "Spirit of British Columbia" },
       { "mmsi": "316001269", "name": "Spirit of Vancouver Island" }
     ],
-    "$boundingBox": "The BC coast from the Gulf Islands to Prince Rupert and Haida Gwaii, [[lat, lon], [lat, lon]] (aisstream order).",
+    "$boundingBox": "The BC coast from the Gulf Islands to Prince Rupert and Haida Gwaii, [[lat, lon], [lat, lon]]; fixes outside it are ignored.",
     "boundingBox": [[48.2, -131.5], [54.5, -122.8]],
     "batchS": 10,
     "$coverageGapS": "AIS recorder coverage breaks when consecutive batches are further apart than this; batches are sent every batchS while connected, empty or not (as for SeaBus).",

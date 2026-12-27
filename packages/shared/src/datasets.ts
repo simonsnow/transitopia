@@ -15,7 +15,7 @@ export type DatasetId =
   | "hullo-gtfs"
   | "calgary-transit-gtfs"
   | "calgary-transit-gtfs-rt"
-  | "aisstream";
+  | "openwaters";
 
 export interface Dataset {
   id: DatasetId;
@@ -149,10 +149,16 @@ export const DATASETS: Record<DatasetId, Dataset> = {
     credit: "Schedules: Hullo",
     url: "https://hullo.com",
   },
-  aisstream: {
-    id: "aisstream",
-    credit: "Vessel positions: aisstream.io",
-    url: "https://aisstream.io",
+  openwaters: {
+    id: "openwaters",
+    credit: "Vessel positions: Open Waters AIS",
+    legend:
+      "Contains information from the Open Waters AIS volunteer database, available under the Open Database License (ODbL) 1.0.",
+    url: "https://openwaters.io/ais/faq/license/",
+    license: {
+      name: "ODbL 1.0",
+      url: "https://opendatacommons.org/licenses/odbl/1-0/",
+    },
   },
 };
 

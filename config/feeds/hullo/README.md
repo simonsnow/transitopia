@@ -20,7 +20,7 @@ As checked on 2026-11-01 (version `20261020115220`, 35 KB, `https://hullo.com/gt
 
 ## Real time
 
-No GTFS-realtime was found. The two vessels, *spuhéls* (MMSI 316052439) and *sthuqi'* (MMSI 316052438), broadcast AIS, which the server's leader streams on the same aisstream.io connection as the SeaBus's ([packages/transit-core/DESIGN.md → SeaBus AIS](../../../packages/transit-core/DESIGN.md#seabus-ais)). As for the SeaBus, fixes anchor the timetable rather than being drawn raw.
+No GTFS-realtime was found. The two vessels, *spuhéls* (MMSI 316052439) and *sthuqi'* (MMSI 316052438), broadcast AIS, which the server's leader streams on the same Open Waters connection as the SeaBus's ([packages/transit-core/DESIGN.md → SeaBus AIS](../../../packages/transit-core/DESIGN.md#seabus-ais)). As for the SeaBus, fixes anchor the timetable rather than being drawn raw.
 
 ## Lane and berths
 

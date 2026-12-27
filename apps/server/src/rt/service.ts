@@ -40,7 +40,7 @@ import {
   readRegions,
 } from "@transitopia/data/paths.ts";
 import type { RegionInfo } from "@transitopia/transit-core/config.ts";
-import { aisstreamApiKey, secret } from "../secrets.ts";
+import { openWatersApiKey, secret } from "../secrets.ts";
 import { AisFeed, AisStream } from "./ais.ts";
 import {
   encodeFixes,
@@ -162,7 +162,7 @@ export interface RtServiceOptions {
   poll?: boolean;
   /** Override every feed's key lookup (env / .secrets); null means no keys. */
   apiKey?: string | null;
-  /** Override the aisstream.io key lookup; null means no key (no AIS feed). */
+  /** Override the Open Waters key lookup; null means no key (no AIS feed). */
   aisApiKey?: string | null;
   /** Where AIS fixes go: each feed's under <aisHistoryDir>/<feed>/. */
   aisHistoryDir?: string;
@@ -216,7 +216,7 @@ export class RtService {
     string,
     { cfg: FeedAis; stream: AisFeed | undefined }
   >();
-  /** The one aisstream.io connection every feed's vessels come in on, when this process streams. */
+  /** The one Open Waters connection every feed's vessels come in on, when this process streams. */
   private aisStream: AisStream | undefined;
   private log: (msg: string) => void;
   private record: boolean;
@@ -279,7 +279,7 @@ export class RtService {
     const aisKey =
       opts.aisApiKey === null || opts.forwardTo || !poll ?
         undefined
-      : (opts.aisApiKey ?? aisstreamApiKey());
+      : (opts.aisApiKey ?? openWatersApiKey());
     this.aisStream =
       aisKey ?
         new AisStream({ apiKey: aisKey, log: (m) => this.log(`AIS: ${m}`) })
@@ -372,11 +372,11 @@ export class RtService {
     for (const [id, a] of this.aisFeeds) {
       if (!a.stream) {
         this.log(
-          `No AISSTREAM_API_KEY (env or .secrets), or not polling: ${id}'s vessels estimated from the schedule.`,
+          `No OPENWATERS_API_KEY (env or .secrets), or not polling: ${id}'s vessels estimated from the schedule.`,
         );
         continue;
       }
-      this.log(`Streaming ${id}'s vessel positions from aisstream.io`);
+      this.log(`Streaming ${id}'s vessel positions from Open Waters`);
     }
     await this.aisStream?.start();
     for (const p of this.pollers.values()) await p.start();
@@ -615,7 +615,7 @@ export class RtService {
         routes: a.cfg.routes,
         ...(a.cfg.routes.length === 1 ? { route: a.cfg.routes[0]! } : {}),
         status: "unavailable",
-        error: "No aisstream.io API key configured",
+        error: "No Open Waters API key configured",
         from: 0,
         to: 0,
         data: [],
@@ -677,7 +677,7 @@ export class RtService {
     } else
       body = {
         status: "unavailable",
-        error: "No aisstream.io API key configured",
+        error: "No Open Waters API key configured",
         to: 0,
         complete: false,
         fixes: [],

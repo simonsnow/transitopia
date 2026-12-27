@@ -10,5 +10,5 @@ Each has a **current assumption** that ships as a value in the feed's `feed.json
    - *Assumption:* yes; `fetch-gtfs` archives every version it sees, and without a newer one the route has no trips after 2026-12-31.
 4. **May the GTFS be republished?** Hullo publishes the zip without terms; its website terms don't mention it ([DATA-LICENSES.md](../../../DATA-LICENSES.md)).
    - *Assumption:* Assume fair use and credit as "Schedules: Hullo" (`packages/shared/src/datasets.ts`).
-5. **How well do the vessels' AIS fixes cover the crossing, and match the timetable?** Not probed yet: aisstream.io relies on shore receivers, which may miss mid-strait.
+5. **How well do the vessels' AIS fixes cover the crossing, and match the timetable?** Not probed yet: Open Waters relies on shore receivers, which may miss mid-strait.
    - *Assumption:* the SeaBus's matching with looser limits for an averaged lane and a long crossing (`feed.json` → `ais.match`, `ais.glide`); gaps are filled from the timetable. Check with `npx tsx pipelines/eval-ais.ts --feed hullo` once fixes are recorded.

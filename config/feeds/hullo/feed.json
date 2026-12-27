@@ -18,14 +18,14 @@
     "url": "https://hullo.com/gtfs/gtfs-hullo.zip"
   },
   "ais": {
-    "$comment": "No GTFS-realtime found. Its two vessels' positions from aisstream.io (packages/transit-core/DESIGN.md#seabus-ais), on the server leader's one connection with the SeaBus's, recorded to var/ais-history/hullo/; the browser turns them into timetable anchors (packages/transit-core/src/ais/match.ts). With no block_id, which vessel runs which trip comes from matching. Coverage mid-strait is unknown: gaps are filled from the timetable. OPEN-QUESTIONS #5.",
+    "$comment": "No GTFS-realtime found. Its two vessels' positions from Open Waters (packages/transit-core/DESIGN.md#seabus-ais), on the server leader's one connection with the SeaBus's, recorded to var/ais-history/hullo/; the browser turns them into timetable anchors (packages/transit-core/src/ais/match.ts). With no block_id, which vessel runs which trip comes from matching. Coverage mid-strait is unknown: gaps are filled from the timetable. OPEN-QUESTIONS #5.",
     "routes": ["nan-van"],
     "$vessels": "MMSIs from issue #250 (2026-11-01).",
     "vessels": [
       { "mmsi": "316052439", "name": "spuhéls" },
       { "mmsi": "316052438", "name": "sthuqi'" }
     ],
-    "$boundingBox": "The whole crossing, both harbours with a margin, [[lat, lon], [lat, lon]] (aisstream order).",
+    "$boundingBox": "The whole crossing, both harbours with a margin, [[lat, lon], [lat, lon]]; fixes outside it are ignored.",
     "boundingBox": [[49.13, -123.97], [49.34, -123.08]],
     "$batchS": "As the SeaBus's (config/feeds/translink/feed.json).",
     "batchS": 10,

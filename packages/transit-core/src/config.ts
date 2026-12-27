@@ -163,6 +163,8 @@ const server = z.strictObject({
   fetchTimeoutS: pos,
   /** The AIS connection is replaced after this long without a position report. */
   aisSilenceS: pos,
+  /** Open Waters sources whose positions are ignored (DATA-LICENSES.md). */
+  aisExcludeSources: z.array(z.string().min(1)),
   /** /healthz fails when the disk holding var/ is fuller than this share. */
   diskMaxUsed: share,
 });
@@ -650,7 +652,7 @@ const feed = z.strictObject({
   routeKey: z.enum(["name", "route_id"]).exactOptional(),
   /** GTFS-realtime, polled by the server's leader only (docs/DESIGN.md#upstream-request-budget). */
   realtime: feedRealtime.exactOptional(),
-  /** Its vessels' AIS positions, streamed by the server's leader (aisstream.io). */
+  /** Its vessels' AIS positions, streamed by the server's leader (Open Waters). */
   ais: feedAis.exactOptional(),
   /**
    * Rewrites of its stop names before a station's name is taken from them (plan/stations.ts →

@@ -13,7 +13,6 @@ import {
   encodeFixes,
   fixToVehicle,
   parseAisMessage,
-  parseAisTime,
   vehicleToFix,
 } from "@transitopia/transit-core/ais/fixes.ts";
 import {
@@ -155,30 +154,21 @@ const fix = (sec: number, f: number, extra: Partial<AisFix> = {}): AisFix => {
 };
 
 describe("parseAisMessage", () => {
+  const vessels = new Map([["316028554", "Burrard Otter II"]]);
   const msg = {
-    MessageType: "PositionReport",
-    MetaData: {
-      MMSI: 316028554,
-      ShipName: "BURRARD OTTER II    ",
-      latitude: 49.30374,
-      longitude: -123.08787,
-      time_utc: "2026-09-29 02:09:16.130641461 +0000 UTC",
-    },
-    Message: {
-      PositionReport: {
-        Sog: 12.7,
-        Cog: 25,
-        TrueHeading: 26,
-        Latitude: 49.30374,
-        Longitude: -123.08787,
-        Valid: true,
-      },
-    },
+    type: "event",
+    time: "2026-09-29T02:09:16.130641461Z",
+    source: "udp:6e5f1863a19c",
+    mmsi: 316028554,
+    msg_type: "PositionReport",
+    lat: 49.30374,
+    lon: -123.08787,
+    message: { Sog: 12.7, Cog: 25, TrueHeading: 26, Valid: true },
   };
   it("reads a position report for a tracked vessel", () => {
-    expect(parseAisMessage(msg, new Set(["316028554"]))).toEqual({
+    expect(parseAisMessage(msg, vessels)).toEqual({
       mmsi: "316028554",
-      name: "BURRARD OTTER II",
+      name: "Burrard Otter II",
       ts: Date.parse("2026-09-29T02:09:16.130Z"),
       lat: 49.30374,
       lon: -123.08787,
@@ -187,26 +177,22 @@ describe("parseAisMessage", () => {
     });
   });
   it('ignores other vessels, other message types and "not available" values', () => {
-    expect(parseAisMessage(msg, new Set(["1"]))).toBeUndefined();
-    expect(
-      parseAisMessage(
-        { ...msg, MessageType: "ShipStaticData" },
-        new Set(["316028554"]),
-      ),
-    ).toBeUndefined();
-    const na = {
-      ...msg,
-      Message: {
-        PositionReport: { ...msg.Message.PositionReport, Sog: 102.3, Cog: 360 },
-      },
-    };
-    const f = parseAisMessage(na, new Set(["316028554"]))!;
+    expect(parseAisMessage(msg, new Map([["1", "x"]]))).toBeUndefined();
+    for (const bad of [
+      { msg_type: "ShipStaticData" },
+      { type: "welcome" },
+      { time: "garbage" },
+      { lat: 91 },
+      { message: { ...msg.message, Valid: false } },
+    ])
+      expect(parseAisMessage({ ...msg, ...bad }, vessels)).toBeUndefined();
+    const na = { ...msg, message: { Sog: 102.3, Cog: 360 } };
+    const f = parseAisMessage(na, vessels)!;
     expect(f.sog).toBeUndefined();
     expect(f.cog).toBeUndefined();
-    expect(parseAisTime("garbage")).toBeUndefined();
   });
   it("round-trips through the recorder and wire formats", () => {
-    const f = parseAisMessage(msg, new Set(["316028554"]))!;
+    const f = parseAisMessage(msg, vessels)!;
     expect(vehicleToFix(fixToVehicle(f, "seabus"))).toEqual(f);
     expect(decodeFixes(encodeFixes([f]))).toEqual([f]);
   });
@@ -588,27 +574,23 @@ describe("AisFeed", () => {
       await stream.start();
       emit("open");
       expect(JSON.parse(sent[0]!)).toMatchObject({
-        APIKey: "k",
-        FiltersShipMMSI: ["316042365"],
+        type: "subscribe",
+        mmsi: [316042365],
       });
       emit("message", {
-        data: JSON.stringify({ MessageType: "SubscriptionConfirmation" }),
+        data: JSON.stringify({ type: "welcome" }),
       });
       expect(feed.status().connected).toBe(true);
       const now = new Date();
-      const utc =
-        now.toISOString().replace("T", " ").replace("Z", "") + " +0000 UTC";
       emit("message", {
         data: JSON.stringify({
-          MessageType: "PositionReport",
-          MetaData: {
-            MMSI: 316042365,
-            ShipName: "BURRARD CHINOOK",
-            latitude: 49.29,
-            longitude: -123.1,
-            time_utc: utc,
-          },
-          Message: { PositionReport: { Sog: 11, Cog: 30 } },
+          type: "event",
+          msg_type: "PositionReport",
+          mmsi: 316042365,
+          lat: 49.29,
+          lon: -123.1,
+          time: new Date().toISOString(),
+          message: { Sog: 11, Cog: 30 },
         }),
       });
       await new Promise((r) => setTimeout(r, 10));
@@ -713,26 +695,20 @@ describe("AisFeed", () => {
       emit("open");
       expect(connections).toBe(1);
       const sub = JSON.parse(sent[0]!);
-      expect(sub.FiltersShipMMSI).toEqual(["316042365", "316052438"]);
-      expect(sub.BoundingBoxes).toHaveLength(2);
+      expect(sub.mmsi).toEqual([316042365, 316052438]);
       emit("message", {
-        data: JSON.stringify({ MessageType: "SubscriptionConfirmation" }),
+        data: JSON.stringify({ type: "welcome" }),
       });
       expect(b.status().connected).toBe(true);
-      const utc =
-        new Date().toISOString().replace("T", " ").replace("Z", "")
-        + " +0000 UTC";
       emit("message", {
         data: JSON.stringify({
-          MessageType: "PositionReport",
-          MetaData: {
-            MMSI: 316052438,
-            ShipName: "STHUQI",
-            latitude: 49.3,
-            longitude: -123.5,
-            time_utc: utc,
-          },
-          Message: { PositionReport: { Sog: 20, Cog: 270 } },
+          type: "event",
+          msg_type: "PositionReport",
+          mmsi: 316052438,
+          lat: 48.3,
+          lon: -123.5,
+          time: new Date().toISOString(),
+          message: { Sog: 20, Cog: 270 },
         }),
       });
       await new Promise((r) => setTimeout(r, 10));
@@ -755,6 +731,18 @@ describe("AisStream reconnecting", () => {
 
   const silenceMs = serverConfig.aisSilenceS * 1000;
 
+  const event = (more: object = {}) => ({
+    type: "event",
+    msg_type: "PositionReport",
+    mmsi: 316042365,
+    lat: 49.29,
+    lon: -123.1,
+    time: new Date().toISOString(),
+    source: "udp:1",
+    message: { Sog: 11, Cog: 30 },
+    ...more,
+  });
+
   /** A socket that, like one whose peer is gone, emits no close event when closed. */
   class FakeSocket {
     closed = false;
@@ -772,13 +760,11 @@ describe("AisStream reconnecting", () => {
     confirm() {
       this.emit("open");
       this.emit("message", {
-        data: JSON.stringify({ MessageType: "SubscriptionConfirmation" }),
+        data: JSON.stringify({ type: "welcome" }),
       });
     }
-    position() {
-      this.emit("message", {
-        data: JSON.stringify({ MessageType: "PositionReport" }),
-      });
+    position(more?: object) {
+      this.emit("message", { data: JSON.stringify(event(more)) });
     }
   }
 
@@ -793,8 +779,29 @@ describe("AisStream reconnecting", () => {
         return s as any;
       },
     });
+    const feed = new AisFeed({
+      timezone: TZ,
+      cfg: {
+        vessels: [{ mmsi: "316042365", name: "Burrard Chinook" }],
+        boundingBox: [
+          [49.27, -123.14],
+          [49.33, -123.05],
+        ],
+        batchS: 3600,
+        maxBackoffS: 5,
+      },
+      routes: ["seabus"],
+      record: false,
+      recorder: {
+        timezone: TZ,
+        init: async () => {},
+        hourFile: async () => undefined,
+      } as any,
+      log: () => {},
+    });
+    stream.add(feed);
     await stream.start();
-    return { stream, sockets };
+    return { stream, sockets, feed };
   }
 
   it("replaces a connection that goes silent without closing", async () => {
@@ -834,6 +841,24 @@ describe("AisStream reconnecting", () => {
     stream.stop();
     await vi.advanceTimersByTimeAsync(2 * silenceMs);
     expect(sockets).toHaveLength(2);
+  });
+
+  it("ignores excluded sources and fixes outside the feed's box", async () => {
+    const { stream, sockets, feed } = await started();
+    const s = sockets[0]!;
+    s.confirm();
+    s.position({ source: "aishub" });
+    s.position({ lat: 48.4 });
+    expect(feed.status().fixesInMemory).toBe(0);
+    s.position();
+    expect(feed.status().fixesInMemory).toBe(1);
+
+    // Excluded positions don't count as the connection working.
+    await vi.advanceTimersByTimeAsync(silenceMs - 1000);
+    s.position({ source: "aishub" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(s.closed).toBe(true);
+    stream.stop();
   });
 
   it("replaces a connection that never opens", async () => {
