@@ -22,6 +22,7 @@ import {
   localDate,
   type ServiceDate,
 } from "@transitopia/transit-core/time.ts";
+import { serverConfig } from "../config.ts";
 import { hourKey, type Recorder } from "./recorder.ts";
 
 const URL = "wss://stream.aisstream.io/v0/stream";
@@ -74,6 +75,9 @@ export class AisStream {
   private running = false;
   private backoffS = MIN_BACKOFF_S;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Drops the connection when it goes silent (`watchSilence`). */
+  private silenceTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The last position report, or the first subscription's confirmation before there is one. */
   private lastMessageAt: number | undefined;
   private lastError: string | undefined;
   private messages = 0;
@@ -104,6 +108,7 @@ export class AisStream {
   stop(): void {
     this.running = false;
     clearTimeout(this.timer);
+    clearTimeout(this.silenceTimer);
     for (const feed of this.feeds) feed.stop();
     this.socket?.close();
     this.socket = undefined;
@@ -126,6 +131,7 @@ export class AisStream {
     if (!this.running) return;
     const socket = (this.opts.connect ?? ((url) => new WebSocket(url)))(URL);
     this.socket = socket;
+    this.watchSilence(socket);
     socket.addEventListener("open", () => {
       socket.send(
         JSON.stringify({
@@ -136,28 +142,53 @@ export class AisStream {
         }),
       );
     });
-    socket.addEventListener("message", (ev) => void this.onMessage(ev.data));
+    socket.addEventListener("message", (ev) => {
+      // A connection given up on can still deliver messages while it closes.
+      if (this.socket === socket) void this.onMessage(socket, ev.data);
+    });
     socket.addEventListener("error", () => {
+      if (this.socket !== socket) return;
       this.lastError = "WebSocket error";
     });
     socket.addEventListener("close", (ev) => {
       if (this.socket !== socket) return;
-      this.connected = false;
-      this.socket = undefined;
-      if (!this.running) return;
       if (ev.reason) this.lastError = ev.reason;
-      this.log(
-        `Disconnected (${ev.code}${ev.reason ? ` ${ev.reason}` : ""}); reconnecting in ${this.backoffS}s`,
-      );
-      this.timer = setTimeout(() => this.connect(), this.backoffS * 1000);
-      this.backoffS = Math.min(
-        Math.max(MIN_BACKOFF_S, ...this.feeds.map((f) => f.cfg.maxBackoffS)),
-        this.backoffS * 2,
+      this.reconnect(
+        `Disconnected (${ev.code}${ev.reason ? ` ${ev.reason}` : ""})`,
       );
     });
   }
 
-  private async onMessage(data: unknown): Promise<void> {
+  /** Forget the current connection, and open another after the backoff. */
+  private reconnect(why: string): void {
+    clearTimeout(this.silenceTimer);
+    this.connected = false;
+    this.socket = undefined;
+    if (!this.running) return;
+    this.log(`${why}; reconnecting in ${this.backoffS}s`);
+    this.timer = setTimeout(() => this.connect(), this.backoffS * 1000);
+    this.backoffS = Math.min(
+      Math.max(MIN_BACKOFF_S, ...this.feeds.map((f) => f.cfg.maxBackoffS)),
+      this.backoffS * 2,
+    );
+  }
+
+  /**
+   * (Re)start the wait for the next position report. A connection can stop delivering without ever
+   * closing, so after `aisSilenceS` without one it's replaced (config/server/server.json).
+   */
+  private watchSilence(socket: Socket): void {
+    clearTimeout(this.silenceTimer);
+    const { aisSilenceS } = serverConfig;
+    this.silenceTimer = setTimeout(() => {
+      this.lastError = `No position reports for ${aisSilenceS} s`;
+      // Its close event may come much later or never, so don't wait for it.
+      this.reconnect(this.lastError);
+      socket.close();
+    }, aisSilenceS * 1000);
+  }
+
+  private async onMessage(socket: Socket, data: unknown): Promise<void> {
     const text =
       typeof data === "string" ? data : (
         Buffer.from(
@@ -172,7 +203,8 @@ export class AisStream {
     } catch {
       return;
     }
-    this.lastMessageAt = Date.now();
+    // Decoding is asynchronous: the connection may have been replaced meanwhile.
+    if (this.socket !== socket) return;
     this.messages++;
     if (msg.error) {
       this.lastError = String(msg.error);
@@ -183,10 +215,15 @@ export class AisStream {
       if (!this.connected)
         this.log(`Connected; tracking ${this.byMmsi.size} vessels`);
       this.connected = true;
-      this.backoffS = MIN_BACKOFF_S;
       this.lastError = undefined;
+      // Only the first counts as a message: one per reconnect would hide a silent feed from /healthz.
+      this.lastMessageAt ??= Date.now();
       return;
     }
+    this.lastMessageAt = Date.now();
+    // Not on confirmation: while connections are confirmed but bring nothing, retries keep slowing.
+    this.backoffS = MIN_BACKOFF_S;
+    this.watchSilence(socket);
     const fix = parseAisMessage(msg, new Set(this.byMmsi.keys()));
     if (fix) this.byMmsi.get(fix.mmsi)?.accept(fix);
   }
