@@ -8,8 +8,11 @@ import yazl from "yazl";
 import {
   calendarRange,
   feedInfoFromCalendar,
+  hasFeedInfo,
   writeWithFeedInfo,
 } from "../src/gtfs-feed-info.ts";
+import { feedForDate } from "@transitopia/transit-core/plan/types.ts";
+import { serviceDate } from "@transitopia/transit-core/time.ts";
 import { listEntries, readCsvAll, zipSignature } from "../src/gtfs-zip.ts";
 
 let dir: string;
@@ -78,6 +81,74 @@ describe("feed_info.txt from the calendar", () => {
     );
     // feed_info.txt is left out of the signature, so the timetable check still works.
     expect(await zipSignature(dest)).toBe(await zipSignature(src));
+  });
+
+  // As TransLink's from 2026-12-18: no feed_info.txt, this schedule period and the next in one zip.
+  const translink = {
+    "agency.txt": "agency_id,agency_name\nTL,TransLink\n",
+    "routes.txt": "route_id,route_short_name\n6641,099\n",
+    "calendar.txt": `${header}1_a,1,1,1,1,1,0,0,20260907,20270103\n1_b,1,1,1,1,1,0,0,20270104,20270418\n`,
+    "signup_periods.txt":
+      "sign_id,from_date,to_date\n221,20260907,20270103\n224,20270104,20270418\n",
+  };
+
+  it("versions by when it was published, so a later export is the newer one", async () => {
+    const path = await zip("translink.zip", translink);
+    const info = async (published: string) => {
+      const row = await feedInfoFromCalendar(path, new Date(published));
+      return {
+        version: row.feed_version!,
+        start: serviceDate(row.feed_start_date!),
+        end: serviceDate(row.feed_end_date!),
+        path: "",
+        builtAt: "",
+      };
+    };
+    const dec18 = await info("Fri, 18 Dec 2026 19:04:59 GMT");
+    const dec24 = await info("Thu, 24 Dec 2026 16:37:14 GMT");
+    expect(dec24).toMatchObject({
+      version: "26SEP_20261224T163714Z",
+      start: "20260907",
+      end: "20270418",
+    });
+    // TransLink's last version with its own feed_info.txt, and one if it adds it back.
+    const own = {
+      ...dec18,
+      version: "26SEP_20261211",
+      end: serviceDate("20270103"),
+    };
+    const restored = { ...dec18, version: "26SEP_20270101" };
+    const pick = (date: string, ...feeds: (typeof own)[]) =>
+      feedForDate(
+        { schema: 1, generatedAt: "", coverage: null, feeds },
+        serviceDate(date),
+      )?.version;
+    for (const date of ["20260907", "20270103", "20270104", "20270418"])
+      expect(pick(date, dec24, own, dec18)).toBe(dec24.version);
+    expect(pick("20270104", restored, dec24)).toBe(restored.version);
+  });
+
+  it("knows a feed_info.txt it can use", async () => {
+    const withInfo = (text: string) => ({
+      ...translink,
+      "feed_info.txt": text,
+    });
+    expect(await hasFeedInfo(await zip("none.zip", translink))).toBe(false);
+    expect(
+      await hasFeedInfo(
+        await zip(
+          "own.zip",
+          withInfo(
+            "feed_start_date,feed_end_date,feed_version\n20260907,20270103,26SEP_20261211\n",
+          ),
+        ),
+      ),
+    ).toBe(true);
+    expect(
+      await hasFeedInfo(
+        await zip("partial.zip", withInfo("feed_version\n26SEP_20261211\n")),
+      ),
+    ).toBe(false);
   });
 
   it("refuses a feed without service dates", async () => {

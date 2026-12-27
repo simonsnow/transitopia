@@ -190,16 +190,27 @@ const stats: z.ZodType<StatsConfig> = z.strictObject({
     .min(1),
 });
 
-const recording = z.strictObject({
-  retentionDays: z.number().int().positive(),
-  observed,
-  stats,
-  afterServiceDayH: pos,
-  /** The zone of the server's own schedule: dataBuildAt and the keys of jobs that aren't per feed. */
-  timezone: z.string().min(1),
-  dataBuildAt: hhmm,
-  initialBuildProfileMaxAgeH: pos,
-});
+const recording = z
+  .strictObject({
+    /** Raw real-time data's hour files, kept locally and in the archive. */
+    retentionDays: z.number().int().positive(),
+    /** Raw real-time rows in the database: the daily statistics job's window. */
+    databaseRetentionDays: z.number().int().positive(),
+    observed,
+    stats,
+    afterServiceDayH: pos,
+    /** The zone of the server's own schedule: dataBuildAt and the keys of jobs that aren't per feed. */
+    timezone: z.string().min(1),
+    dataBuildAt: hhmm,
+    initialBuildProfileMaxAgeH: pos,
+  })
+  .refine((r) => r.databaseRetentionDays <= r.retentionDays, {
+    message: "databaseRetentionDays is at most retentionDays",
+  })
+  .refine((r) => r.databaseRetentionDays * 24 >= r.afterServiceDayH + 48, {
+    message:
+      "databaseRetentionDays must leave the daily job a day after afterServiceDayH (and a day to catch up)",
+  });
 
 // --- config/features/reconcile.json ---
 
@@ -333,8 +344,6 @@ const routes = z.strictObject({
     .string()
     .regex(/^#[0-9a-fA-F]{6}$/, "expected #rrggbb")
     .exactOptional(),
-  /** Merge period-specific GTFS route_ids such as 1-20800 and 1-20803 into one named route. */
-  mergePeriodRoutes: z.boolean().exactOptional(),
   routes: z
     .array(route)
     .refine(
@@ -617,8 +626,10 @@ const feed = z.strictObject({
       /**
        * For a feed published without feed_info.txt: fetch-gtfs writes one, its dates from the
        * calendar and its version "<start>-<hash of its files>" (packages/data/src/gtfs-feed-info.ts).
+       * "if-missing" is for a feed that has one only sometimes (TransLink): its own is kept, and one
+       * written for it is versioned by when the zip was published, "26SEP_20261224T163714Z".
        */
-      feedInfo: z.literal("calendar").exactOptional(),
+      feedInfo: z.enum(["calendar", "if-missing"]).exactOptional(),
     }),
     z.strictObject({
       /**

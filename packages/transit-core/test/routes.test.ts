@@ -142,15 +142,15 @@ describe("selectRoutes", () => {
   it("refuses an entry matching two routes, and two routes with one key", () => {
     expect(() =>
       selectRoutes(
-        [row("a", "5", "Robson"), row("b", "5", "Robson")],
-        cfg({ routes: [{ key: "5", match: { route_short_name: "5" } }] }),
+        [row("a", "5", "Robson"), row("b", "6", "Robson")],
+        cfg({ routes: [{ key: "5", match: { route_long_name: "Robson" } }] }),
         "translink",
         undefined,
       ),
     ).toThrow(/matches more than one/);
     expect(() =>
       selectRoutes(
-        [row("a", "005", "Robson"), row("b", "5", "Davie")],
+        [row("a", "005", "Robson"), row("b", "5", "Davie", "1")],
         cfg({ routes: [] }),
         "translink",
         undefined,
@@ -158,47 +158,24 @@ describe("selectRoutes", () => {
     ).toThrow(/Two routes have the key 5/);
   });
 
-  it("merges period-specific route ids only when Calgary opts in", () => {
-    const rows = [
-      row("1-20800", "1", "Bowness/Forest Lawn"),
-      row("1-20803", "1", "Bowness/Forest Lawn"),
-      row("201-20786", "201", "Red Line", "0"),
-      row("201-20799", "201", "Red Line", "0"),
-    ];
-    const config = cfg({
-      mergePeriodRoutes: true,
-      routes: [
-        {
-          key: "red-line",
-          match: { route_long_name: "Red Line" },
-          kind: "track",
-        },
+  it("draws one route for GTFS routes with one key and type (one per schedule period)", () => {
+    const { routes } = selectRoutes(
+      [
+        row("10-20803", "10", "Macleod Trail"),
+        row("MO-20803", "MO", "MAX Orange"),
+        row("10-20800", "10", "City Hall/Southcentre"),
+        row("MO-20800", "MO", "MAX Orange"),
       ],
-    });
-    const { routes } = selectRoutes(rows, config, "calgary-transit", undefined);
-    expect(routes).toHaveLength(2);
-    expect(routes.find((r) => r.key === "1")).toMatchObject({
-      gtfsRouteId: "1-20800",
-      mergedGtfsRouteIds: ["1-20803"],
-    });
-    expect(routes.find((r) => r.key === "red-line")).toMatchObject({
-      gtfsRouteId: "201-20786",
-      mergedGtfsRouteIds: ["201-20799"],
-    });
-    expect(() =>
-      selectRoutes(rows, cfg({ routes: [] }), "calgary-transit", undefined),
-    ).toThrow(/Two routes have the key 1/);
-    expect(() =>
-      selectRoutes(
-        [
-          row("1-20800", "1", "Bowness/Forest Lawn"),
-          row("1-20803", "2", "Different route"),
-        ],
-        config,
-        "calgary-transit",
-        undefined,
-      ),
-    ).toThrow(/differs from its other period/);
+      cfg({ routes: [{ key: "MO", match: { route_short_name: "MO" } }] }),
+      "calgary-transit",
+      undefined,
+    );
+    expect(
+      routes.map((r) => [r.label, r.gtfsRouteId, r.mergedGtfsRouteIds]),
+    ).toEqual([
+      ["MO MAX Orange", "MO-20803", ["MO-20800"]],
+      ["10 Macleod Trail", "10-20803", ["10-20800"]],
+    ]);
   });
 
   it("keys merged feeds by route_id and can scope overrides to an agency", () => {
