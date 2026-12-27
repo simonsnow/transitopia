@@ -26,6 +26,7 @@ All on [data.calgary.ca](https://data.calgary.ca), keyless, checked 2026-11-27 (
 - **No `feed_info.txt`.** `fetch-gtfs` writes one from the calendar (`feed.json` → `static.feedInfo`): the first version is `20261013-7d453bb2`, 2026-10-13 to 2026-12-20 ([packages/transit-core/DESIGN.md → Timetables](../../../packages/transit-core/DESIGN.md#timetables)).
 - **One schedule period per zip**, its `Last-Modified` the date the period starts (OPEN-QUESTIONS #2).
 - **`route_id`s carry a period suffix** that changes between periods (`93-20800`; the CTrain's `201-20786`), so routes are matched by name as everywhere. The MAX lines' short names are letters (`MO` MAX Orange, `MP`, `MY`, `MT`, `MG`), the 302 BRT's a number.
+- When an export contains two schedule periods at once, `routes.json` merges IDs with the same prefix, name and type (for example `1-20800` and `1-20803`) into one route. Both IDs still resolve to its trips.
 - **No `route_color`**: the colours are ours (`routes.json`, OPEN-QUESTIONS #5).
 - **The CTrain is `route_type` 0**, drawn as the `light-rail` mode.
 - **No parent stations.** CTrain platforms are named by direction, some with a note or a typo: `NB Anderson CTrain Station`, `EB 3 Street SW Station (Free Fare Zone)`, `NB Erlton / Stampede CTrain Staion`, `… Jubilee CTrain Stn`. `feed.json` → `stationNames` rewrites them so each station's platforms group into one: 46 stations, where the only pair still apart is `EB Downtown West-Kerby Station` and `WB Downtown-West Kerby Station`, to merge in the feature registry.
