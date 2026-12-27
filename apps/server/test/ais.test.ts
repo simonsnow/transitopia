@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +27,7 @@ import {
 } from "@transitopia/transit-core/time.ts";
 import type { ServicePlan } from "@transitopia/transit-core/plan/types.ts";
 import type { KinematicsConfig } from "@transitopia/transit-core/movement/kinematics.ts";
+import { serverConfig } from "../src/config.ts";
 import { AisFeed, AisStream } from "../src/rt/ais.ts";
 import {
   glideCorrections,
@@ -745,5 +746,116 @@ describe("AisFeed", () => {
     } finally {
       for (const dir of dirs) await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("AisStream reconnecting", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  const silenceMs = serverConfig.aisSilenceS * 1000;
+
+  /** A socket that, like one whose peer is gone, emits no close event when closed. */
+  class FakeSocket {
+    closed = false;
+    listeners: Record<string, ((ev: any) => void)[]> = {};
+    send() {}
+    close() {
+      this.closed = true;
+    }
+    addEventListener(type: string, fn: (ev: any) => void) {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    emit(type: string, ev: any = {}) {
+      this.listeners[type]?.forEach((fn) => fn(ev));
+    }
+    confirm() {
+      this.emit("open");
+      this.emit("message", {
+        data: JSON.stringify({ MessageType: "SubscriptionConfirmation" }),
+      });
+    }
+    position() {
+      this.emit("message", {
+        data: JSON.stringify({ MessageType: "PositionReport" }),
+      });
+    }
+  }
+
+  async function started() {
+    const sockets: FakeSocket[] = [];
+    const stream = new AisStream({
+      apiKey: "k",
+      log: () => {},
+      connect: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s as any;
+      },
+    });
+    await stream.start();
+    return { stream, sockets };
+  }
+
+  it("replaces a connection that goes silent without closing", async () => {
+    const { stream, sockets } = await started();
+    const first = sockets[0]!;
+    first.confirm();
+    // Position reports keep it open.
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(silenceMs - 1000);
+      first.position();
+    }
+    await vi.advanceTimersByTimeAsync(silenceMs - 1000);
+    expect(first.closed).toBe(false);
+    expect(stream.connected).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(first.closed).toBe(true);
+    expect(stream.connected).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.confirm();
+    sockets[1]!.position();
+    expect(stream.status()).toMatchObject({
+      connected: true,
+      lastMessageAgeS: 0,
+      lastError: null,
+    });
+
+    // The old socket's late events don't touch the new connection.
+    const { messages } = stream.status();
+    first.position();
+    first.emit("close", { code: 1006, reason: "" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(stream.status()).toMatchObject({ connected: true, messages });
+    expect(sockets).toHaveLength(2);
+
+    stream.stop();
+    await vi.advanceTimersByTimeAsync(2 * silenceMs);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("replaces a connection that never opens", async () => {
+    const { stream, sockets } = await started();
+    await vi.advanceTimersByTimeAsync(silenceMs + 5000);
+    expect(sockets).toHaveLength(2);
+    stream.stop();
+  });
+
+  it("keeps the last message's age while new connections bring no positions", async () => {
+    const { stream, sockets } = await started();
+    sockets[0]!.confirm();
+    sockets[0]!.position();
+    for (let i = 1; i <= 3; i++) {
+      await vi.advanceTimersByTimeAsync(silenceMs + 5000);
+      expect(sockets).toHaveLength(i + 1);
+      sockets[i]!.confirm();
+    }
+    expect(stream.status()).toMatchObject({
+      connected: true,
+      lastMessageAgeS: (3 * (silenceMs + 5000)) / 1000,
+    });
+    stream.stop();
   });
 });

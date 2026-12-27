@@ -161,6 +161,8 @@ const server = z.strictObject({
   }),
   /** How long an upstream poll may take, the download included. */
   fetchTimeoutS: pos,
+  /** The AIS connection is replaced after this long without a position report. */
+  aisSilenceS: pos,
   /** /healthz fails when the disk holding var/ is fuller than this share. */
   diskMaxUsed: share,
 });
