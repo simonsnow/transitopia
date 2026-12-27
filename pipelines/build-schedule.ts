@@ -144,9 +144,9 @@ const STOP_OFFSET_WARN_M = 150;
  * 23: routes can be lines only (`vehicles: false`), and feed-specific route keys can use GTFS
  * route_id with the rider-facing short name stored separately.
  * 24: weekday figures are the gap kept to two thirds of the time (schedule/frequency.ts →
- * weekdayFigure), not the median of hourly worst waits.
+ * weekdayFigure), not the median of hourly worst waits. 25: shapes the same as another are joined.
  */
-const PLAN_FORMAT = 24;
+const PLAN_FORMAT = 25;
 
 const roadsFile = (feed: string) => join(feedPaths(feed).roads, "latest.json");
 
@@ -242,6 +242,32 @@ async function latestFirst<R extends { route_id?: string | undefined }>(
   return rows.toSorted((a, b) => last(b).localeCompare(last(a)));
 }
 
+/**
+ * Shapes the same as an earlier one (the same line, serving the same stops), by id, and which. An
+ * export of two schedule periods has most shapes twice, under one id per period (TransLink's from
+ * 2026-12-18: 2,056 bus shapes, 1,031 before); joined, trips of both periods share their patterns.
+ */
+export function sameShapes(
+  shapes: Iterable<{
+    id: string;
+    kind: RouteKind;
+    stops: ReadonlySet<string>;
+    coords: LonLat[];
+  }>,
+): Map<string, string> {
+  const same = new Map<string, string>();
+  const firstWith = new Map<string, string>();
+  for (const { id, kind, stops, coords } of shapes) {
+    const key = createHash("sha1")
+      .update(JSON.stringify([kind, [...stops].sort(), coords]))
+      .digest("base64");
+    const first = firstWith.get(key);
+    if (first === undefined) firstWith.set(key, id);
+    else same.set(id, first);
+  }
+  return same;
+}
+
 /** `loadRoads`: the feed's road graph, asked for only when it has bus routes to match to it. */
 export async function buildPlan(
   zipPath: string,
@@ -320,17 +346,23 @@ export async function buildPlan(
   }
   log(`Selected ${rawTrips.size} trips`);
 
-  // Stop times (the big file), kept only for selected trips.
+  // Stop times (the big file), kept only for selected trips, and only until each is built below:
+  // TransLink's export of two schedule periods has 3.7 million, and the server's build has ~1.5 GB of
+  // heap (deployment/README.md#sizing). One string per stop id, not one per row.
   const stopTimes = new Map<string, StopTimeRow[]>();
+  const stopIds = new Map<string, string>();
   let scanned = 0;
   for await (const row of readCsv(zipPath, "stop_times.txt")) {
     scanned++;
     if (!rawTrips.has(row.trip_id!)) continue;
     let list = stopTimes.get(row.trip_id!);
     if (!list) stopTimes.set(row.trip_id!, (list = []));
+    let stopId = stopIds.get(row.stop_id!);
+    if (stopId === undefined)
+      stopIds.set(row.stop_id!, (stopId = row.stop_id!));
     list.push({
       seq: Number(row.stop_sequence),
-      stopId: row.stop_id!,
+      stopId,
       arr: parseGtfsTime(row.arrival_time ?? ""),
       dep: parseGtfsTime(row.departure_time ?? ""),
       // GTFS: 1 = no pickup / no drop-off (2 and 3 = phone or coordinate with driver: still possible).
@@ -420,12 +452,25 @@ export async function buildPlan(
     if (!set) shapeStops.set(t.shape, (set = new Set()));
     for (const st of stopTimes.get(t.id) ?? []) set.add(st.stopId);
   }
+  for (const pts of shapePts.values()) pts.sort((a, b) => a.seq - b.seq);
+  const sameAs = sameShapes(
+    [...shapePts].map(([id, pts]) => ({
+      id,
+      kind: shapeKind.get(id) ?? "bus",
+      stops: shapeStops.get(id) ?? new Set<string>(),
+      coords: pts.map((x) => x.p),
+    })),
+  );
+  for (const id of sameAs.keys()) shapePts.delete(id);
+  if (sameAs.size) {
+    for (const t of rawTrips.values()) t.shape = sameAs.get(t.shape) ?? t.shape;
+    log(`Joined ${sameAs.size} shapes the same as another`);
+  }
   const shapes: Record<string, LonLat[]> = {};
   const matched = new Map<string, MatchPiece[]>();
   let matchedShare = 0;
   let spurs = 0;
   for (const [id, pts] of shapePts) {
-    pts.sort((a, b) => a.seq - b.seq);
     const kind = shapeKind.get(id) ?? "bus";
     let coords = pts.map((x) => x.p);
     if (kind === "bus") {
@@ -470,6 +515,7 @@ export async function buildPlan(
   let warnedOffsets = 0;
   for (const raw of rawTrips.values()) {
     const list = stopTimes.get(raw.id);
+    stopTimes.delete(raw.id);
     if (!list || list.length < 2) continue;
     list.sort((a, b) => a.seq - b.seq);
     const key = `${raw.route.key}|${raw.direction}|${raw.shape}|${list.map((s) => `${s.stopId}:${s.access}`).join(",")}`;
