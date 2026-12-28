@@ -77,7 +77,7 @@ Tapping a station (its marker or name), a bus exchange (its marker or name: draw
 
 ### Terminal traffic
 
-While the map shows the present, a ferry terminal with webcams (Balfour and Kootenay Bay) has a "Terminal traffic" section on its card (`src/TransitMap/TerminalTraffic.tsx`): how busy it is, about how many vehicles were seen waiting and when, against what a sailing holds, and each webcam's latest image with a link to its page to check it by. Its marker on the map is green, amber or red by the same level, and plain when there's none. The server does the counting ([apps/server → Terminal webcams](../server/README.md#terminal-webcams)).
+While the map shows the present, a ferry terminal with webcams (Balfour and Kootenay Bay) has a "Terminal traffic" section on its card (`src/TransitMap/TerminalTraffic.tsx`): how busy it is, about how many car spaces the lineup takes and when, against what a sailing has, and each webcam's latest image with a link to its page to check it by. Its marker on the map is green, amber or red by the same level, and plain when there's none. The server does the counting ([apps/server → Terminal webcams](../server/README.md#terminal-webcams)).
 
 ## Cross-references
 

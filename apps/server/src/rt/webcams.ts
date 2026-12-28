@@ -1,6 +1,6 @@
 // Traffic at a feed's terminals from their webcams (apps/server/README.md#terminal-webcams): the
-// leader fetches each camera's latest image on a fixed schedule, counts the vehicles waiting in it
-// (vehicle-detector.ts), and serves the count with the very image it was counted in, so a rider can
+// leader fetches each camera's latest image on a fixed schedule, works out the car spaces
+// taken by the vehicles waiting in it (vehicle-detector.ts, car-spaces.ts), and serves the count with the very image it was counted in, so a rider can
 // check it. Client requests never trigger a fetch.
 
 import { createHash } from "node:crypto";
@@ -10,6 +10,7 @@ import type {
   TerminalTraffic,
 } from "@transitopia/transit-core/rt/live.ts";
 import { serverConfig } from "../config.ts";
+import { carSpaces } from "./car-spaces.ts";
 
 export type WebcamsConfig = NonNullable<FeedInfo["webcams"]>;
 type Terminal = WebcamsConfig["terminals"][number];
@@ -34,7 +35,8 @@ interface Held {
   version: string;
   /** When it was taken (epoch ms). */
   at: number;
-  vehicles: number | undefined;
+  /** Car spaces those waiting take, if it was counted. */
+  spaces: number | undefined;
 }
 
 interface Provider {
@@ -138,12 +140,18 @@ export class Webcams {
     const jpeg = Buffer.from(await (await this.get(latest.url)).arrayBuffer());
     const version = createHash("sha1").update(jpeg).digest("hex").slice(0, 16);
     const boxes = c.queue && (await this.find(jpeg, boundsOf(c.queue)));
-    const vehicles = boxes?.filter((b) =>
-      inPolygon((b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2, c.queue!),
-    ).length;
+    const spaces =
+      boxes
+      && c.lanes
+      && carSpaces(
+        boxes.filter((b) =>
+          inPolygon((b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2, c.queue!),
+        ),
+        c.lanes,
+      ).reduce((n, w) => n + w.spaces, 0);
     this.held.set(
       c.id,
-      [{ jpeg, version, at: latest.at, vehicles }, ...images].slice(
+      [{ jpeg, version, at: latest.at, spaces }, ...images].slice(
         0,
         IMAGES_KEPT,
       ),
@@ -189,8 +197,8 @@ export class Webcams {
           {
             image: `feeds/${this.feed}/webcams/${c.id}/${h.version}.jpg`,
             at: h.at,
-            ...(h.vehicles !== undefined && fresh(h.at) ?
-              { vehicles: h.vehicles }
+            ...(h.spaces !== undefined && fresh(h.at) ?
+              { spaces: Math.round(h.spaces) }
             : {}),
           }
         : {}),
@@ -200,15 +208,15 @@ export class Webcams {
     const counting = t.cameras.flatMap((c, i) =>
       c.queue ? [cameras[i]!] : [],
     );
-    if (!counting.length || counting.some((c) => c.vehicles === undefined))
+    if (!counting.length || counting.some((c) => c.spaces === undefined))
       return { cameras };
-    const vehicles = counting.reduce((n, c) => n + c.vehicles!, 0);
+    const spaces = counting.reduce((n, c) => n + c.spaces!, 0);
     return {
       level:
-        vehicles >= t.busyFrom ? "busy"
-        : vehicles >= t.moderateFrom ? "moderate"
+        spaces >= t.busyFrom ? "busy"
+        : spaces >= t.moderateFrom ? "moderate"
         : "quiet",
-      vehicles,
+      spaces,
       ...(t.sailingHolds ? { sailingHolds: t.sailingHolds } : {}),
       at: Math.min(...counting.map((c) => c.at!)),
       cameras,
@@ -232,7 +240,7 @@ export class Webcams {
               h ?
                 {
                   imageAgeS: Math.round((now - h.at) / 1000),
-                  vehicles: h.vehicles ?? null,
+                  spaces: h.spaces === undefined ? null : Math.round(h.spaces),
                 }
               : null,
             ];

@@ -15,14 +15,14 @@ const LEVELS: Record<TrafficLevel, string> = {
 };
 
 /**
- * A ferry terminal's traffic (apps/web/README.md#terminal-traffic): how busy it is, from the vehicles
- * counted in its webcams' latest images, with those images and links to the webcams to check it by.
+ * A ferry terminal's traffic (apps/web/README.md#terminal-traffic): how busy it is, from the car
+ * spaces taken in its webcams' latest images, with those images and links to the webcams to check it by.
  */
 export const TerminalTrafficSection: React.FC<{
   traffic: TerminalTraffic;
   clock: CardClock;
 }> = ({ traffic, clock }) => {
-  const { level, vehicles, sailingHolds, at, cameras } = traffic;
+  const { level, spaces, sailingHolds, at, cameras } = traffic;
   const [chosen, setChosen] = React.useState<string>();
   const camera = cameras.find((c) => c.id === chosen) ?? cameras[0];
   return (
@@ -38,9 +38,9 @@ export const TerminalTrafficSection: React.FC<{
             {level ? LEVELS[level] : "Can't tell right now"}
           </span>
           <span className="text-[12.5px] leading-snug text-(--card-muted)">
-            {vehicles === undefined || at === undefined ?
+            {spaces === undefined || at === undefined ?
               "The webcam images are too old, too dark or missing."
-            : `About ${vehicles} ${vehicles === 1 ? "vehicle" : "vehicles"} seen waiting at ${cardMinutes(at, clock)}${sailingHolds ? `; the ferry holds about ${sailingHolds}` : ""}`
+            : `${spaces ? `The lineup takes about ${spaces} car ${spaces === 1 ? "space" : "spaces"}` : "No lineup seen"} at ${cardMinutes(at, clock)}${sailingHolds ? `; the ferry has about ${sailingHolds}` : ""}`
             }
           </span>
         </span>

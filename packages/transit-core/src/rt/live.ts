@@ -49,16 +49,16 @@ export interface LiveAisSection extends DataSection {
   data: AisRow[];
 }
 
-/** How busy a terminal is, by the vehicles waiting. */
+/** How busy a terminal is, by the car spaces those waiting take. */
 export type TrafficLevel = "quiet" | "moderate" | "busy";
 
 /** A terminal's traffic, estimated from its webcams' latest images. */
 export interface TerminalTraffic {
   /** Undefined when no image is recent and clear enough to tell. */
   level?: TrafficLevel;
-  /** Vehicles counted waiting, over the cameras that count. */
-  vehicles?: number;
-  /** Vehicles a sailing holds, where known. */
+  /** Car spaces those waiting take (a semi, 3 or 4), over the cameras that count. */
+  spaces?: number;
+  /** Car spaces on a sailing, where known. */
   sailingHolds?: number;
   /** When the oldest image counted was taken (epoch ms). */
   at?: number;
@@ -73,8 +73,8 @@ export interface TerminalCamera {
   /** The latest image, relative to the API base (immutable), and when it was taken (epoch ms). */
   image?: string;
   at?: number;
-  /** Vehicles counted waiting in it. */
-  vehicles?: number;
+  /** Car spaces taken by those waiting in it. */
+  spaces?: number;
 }
 
 /** Traffic at a feed's terminals (apps/server/README.md#terminal-webcams), by GTFS stop_id. */

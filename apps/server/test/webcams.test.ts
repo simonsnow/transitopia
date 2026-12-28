@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import inlandFeed from "@transitopia/config/feeds/bc-inland-ferries/feed.json" with { type: "json" };
 import { parseFeed } from "@transitopia/transit-core/config.ts";
 import { RtService } from "../src/rt/service.ts";
+import { carSpaces } from "../src/rt/car-spaces.ts";
 import { decode } from "../src/rt/vehicle-detector.ts";
 import { inPolygon, Webcams, type Box } from "../src/rt/webcams.ts";
 
@@ -13,9 +14,9 @@ const TAKEN = "2026-12-28T13:33:54-07:00";
 /** A small box centred at a point of the image. */
 const at = (x: number, y: number): Box => ({
   x1: x - 0.01,
-  y1: y - 0.01,
+  y1: y - 0.02,
   x2: x + 0.01,
-  y2: y + 0.01,
+  y2: y + 0.02,
 });
 /** In both terminals' lanes, and in neither. */
 const QUEUED = at(0.65, 0.5);
@@ -34,19 +35,25 @@ function driveBc(taken: () => string, off: number[] = []) {
   }) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
 }
 
-function webcams(found: Box[] | undefined, fetch: typeof globalThis.fetch) {
+function webcams(
+  found: Box[] | undefined,
+  fetch: typeof globalThis.fetch,
+  config = cfg,
+) {
   return new Webcams({
     feed: feed.id,
-    cfg,
+    cfg: config,
     find: async () => found,
     log: () => {},
     fetch,
   });
 }
-const many = (n: number) => Array.from({ length: n }, () => QUEUED);
+/** Cars side by side, in lanes of their own. */
+const abreast = (n: number) =>
+  [0.5, 0.58, 0.66].slice(0, n).map((x) => at(x, 0.5));
 
 describe("terminal webcams", () => {
-  it("counts only the vehicles in the lanes", async () => {
+  it("counts only what is in the lanes", async () => {
     const w = webcams(
       [QUEUED, QUEUED, PARKED],
       driveBc(() => TAKEN),
@@ -56,7 +63,7 @@ describe("terminal webcams", () => {
     expect(s.status).toBe("ok");
     expect(s.terminals["balfour"]).toMatchObject({
       level: "quiet",
-      vehicles: 2,
+      spaces: 1,
       sailingHolds: 80,
       at: Date.parse(TAKEN),
     });
@@ -64,18 +71,27 @@ describe("terminal webcams", () => {
     expect(lineup!.page).toBe("https://www.drivebc.ca/cameras/303");
     // Shown, but not counted.
     expect(ramp!.image).toBeDefined();
-    expect(ramp!.vehicles).toBeUndefined();
+    expect(ramp!.spaces).toBeUndefined();
   });
 
-  it("is busier with more vehicles", async () => {
+  it("is busier with a longer lineup", async () => {
+    const short = {
+      ...cfg,
+      terminals: cfg.terminals.map((t) => ({
+        ...t,
+        moderateFrom: 2,
+        busyFrom: 3,
+      })),
+    };
     for (const [n, level] of [
-      [14, "quiet"],
-      [15, "moderate"],
-      [35, "busy"],
+      [1, "quiet"],
+      [2, "moderate"],
+      [3, "busy"],
     ] as const) {
       const w = webcams(
-        many(n),
+        abreast(n),
         driveBc(() => TAKEN),
+        short,
       );
       await w.poll();
       expect(w.section(NOW).terminals["kootenay-bay"]!.level).toBe(level);
@@ -91,7 +107,7 @@ describe("terminal webcams", () => {
     const later = old.section(NOW + 3_600_000);
     expect(later.status).toBe("stale");
     expect(later.terminals["balfour"]!.level).toBeUndefined();
-    expect(later.terminals["balfour"]!.vehicles).toBeUndefined();
+    expect(later.terminals["balfour"]!.spaces).toBeUndefined();
     // The image and its time still show.
     expect(later.terminals["balfour"]!.cameras[0]!.at).toBe(Date.parse(TAKEN));
 
@@ -140,7 +156,7 @@ describe("the feed's live endpoint", () => {
       record: false,
       dispatch: false,
       aisApiKey: null,
-      findVehicles: async () => many(3),
+      findVehicles: async () => abreast(3),
       log: () => {},
     });
     await service.start();
@@ -149,7 +165,7 @@ describe("the feed's live endpoint", () => {
       const r = await get("/feeds/bc-inland-ferries/live");
       return JSON.parse(String(r.body)).sources.traffic.terminals.balfour;
     };
-    await vi.waitFor(async () => expect((await terminal()).vehicles).toBe(3));
+    await vi.waitFor(async () => expect((await terminal()).spaces).toBe(3));
     const image = await get(`/${(await terminal()).cameras[0].image}`);
     expect(image.status).toBe(200);
     expect(image.headers["Content-Type"]).toBe("image/jpeg");
@@ -172,6 +188,47 @@ describe("the feed's live endpoint", () => {
     await service.start();
     await service.stop();
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("car spaces", () => {
+  const lanes = cfg.terminals[0]!.cameras[0]!.lanes!;
+  const [meetX, meetY] = lanes.meetAt;
+  /** The height in the image of the ground this many car spaces from the stop line. */
+  const ground = (s: number) =>
+    lanes.horizon + 1 / (lanes.spaceStep * (1 / lanes.spaceStep / 0.34 + s));
+  /** A vehicle with its front there, in a lane (0: straight ahead; 1: one to the left). */
+  const car = (s: number, lane = 1, rear = s, tall = 1.2): Box => {
+    const x = (y: number) => meetX - lane * (y - meetY);
+    const [y, w] = [ground(s), lanes.carWidth * (ground(s) - lanes.horizon)];
+    const x1 = x(y) - w / 2;
+    const x2 = x1 + 1.15 * w + (x(ground(rear)) - x(y));
+    return { x1, x2, y1: y - tall * w, y2: y };
+  };
+  const total = (boxes: Box[]) =>
+    carSpaces(boxes, lanes).reduce((n, v) => n + v.spaces, 0);
+
+  it("counts a line of cars one each, near or far", () => {
+    expect(total([0, 1, 2, 3, 4, 5, 6].map((s) => car(s)))).toBeCloseTo(7);
+    // Two lanes at once, in any order.
+    expect(total([car(1, 1), car(0, 2), car(0, 1), car(1, 2)])).toBeCloseTo(4);
+  });
+
+  it("counts a trailer by how far back the next vehicle is", () => {
+    expect(total([car(0), car(3), car(4)])).toBeCloseTo(5);
+    // Some slack isn't a trailer, and an empty lane isn't a vehicle.
+    expect(total([car(0), car(1.4)])).toBeCloseTo(2);
+    expect(total([car(0), car(9)])).toBeCloseTo(2);
+  });
+
+  it("counts a semi by its side, with nothing behind it", () => {
+    const semi = total([car(0, 1, 2.5, 4)]);
+    expect(semi).toBeGreaterThan(3);
+    expect(semi).toBeLessThan(4);
+  });
+
+  it("counts a vehicle found twice once", () => {
+    expect(carSpaces([car(0), car(0.2), car(1.1)], lanes)).toHaveLength(2);
   });
 });
 

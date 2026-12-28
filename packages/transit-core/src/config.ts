@@ -601,7 +601,7 @@ const imagePoint = z.tuple([share, share]);
 
 /**
  * Webcams at a feed's terminals (feed.json → webcams; apps/server/README.md#terminal-webcams): the
- * server's leader counts the vehicles waiting in their latest images.
+ * server's leader counts the car spaces waiting vehicles take in their latest images.
  */
 const feedWebcams = z.strictObject({
   /** The images' dataset registry id (packages/shared/src/datasets.ts). */
@@ -628,24 +628,47 @@ const feedWebcams = z.strictObject({
       z.strictObject({
         /** The terminal's GTFS stop_id. */
         stop: z.string().min(1),
-        /** Vehicles waiting, over all its cameras that count, from which it's "moderate" and "busy". */
+        /** Car spaces taken by those waiting, over all its cameras that count, from which it's "moderate" and "busy". */
         moderateFrom: pos,
         busyFrom: pos,
-        /** Vehicles a sailing holds, to compare them with. */
+        /** Car spaces on a sailing, to compare them with. */
         sailingHolds: pos.exactOptional(),
         cameras: z
           .array(
-            z.strictObject({
-              id: slug,
-              name: z.string().min(1),
-              /** The provider's number for it. */
-              camera: z.number().int().positive(),
-              /**
-               * Where waiting vehicles stand in the image, as a polygon: those whose box centre is
-               * in it are counted. Absent, the camera is shown but not counted.
-               */
-              queue: z.array(imagePoint).min(3).exactOptional(),
-            }),
+            z
+              .strictObject({
+                id: slug,
+                name: z.string().min(1),
+                /** The provider's number for it. */
+                camera: z.number().int().positive(),
+                /**
+                 * Where waiting vehicles stand in the image, as a polygon: those whose box centre is
+                 * in it are counted. Absent, the camera is shown but not counted.
+                 */
+                queue: z.array(imagePoint).min(3).exactOptional(),
+                /**
+                 * The lanes as the camera sees them, needed with `queue`, to tell how many car spaces
+                 * vehicles take (apps/server/src/rt/car-spaces.ts). All in shares of the image.
+                 */
+                lanes: z
+                  .strictObject({
+                    /** Where the lanes' lines would meet, far away. */
+                    meetAt: imagePoint,
+                    /** The height at which the ground would end. */
+                    horizon: share,
+                    /** 1 / (height below the horizon) grows by this per car space. */
+                    spaceStep: pos,
+                    /** The image's height over its width. */
+                    aspect: pos,
+                    /** A car's box is this wide per height below the horizon. */
+                    carWidth: pos,
+                  })
+                  .exactOptional(),
+              })
+              .refine(
+                (c) => !c.queue === !c.lanes,
+                "a queue needs lanes, and the other way round",
+              ),
           )
           .min(1),
       }),
