@@ -15,6 +15,7 @@ on:
       - "packages/cycling-core/**"
       - "pipelines/build-cycling.ts"
       - "pipelines/extract-cycling-osm.ts"
+      - "packages/data/src/download.ts"
       - "packages/data/src/osm-extracts.ts"
       - "packages/data/src/osmium.ts"
       - "packages/data/src/paths.ts"
