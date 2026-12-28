@@ -44,6 +44,7 @@ import {
 import { bandOf, waitText } from "./frequency.ts";
 import { PlaceChip } from "./PlaceChip.tsx";
 import { AlertsSection } from "./Alerts.tsx";
+import { TerminalTrafficSection } from "./TerminalTraffic.tsx";
 
 /** "Eastbound E Hastings St @ Main St" → ["Eastbound", "E Hastings St @ Main St"]. */
 function splitDirection(name: string): [string | undefined, string] {
@@ -695,6 +696,13 @@ const PlaceCardBody: React.FC<{
             onOpen={(p) => go(p)()}
           />
         </CardSection>
+      : null}
+      {place.traffic ?
+        <TerminalTrafficSection
+          key={`${place.feed}/${place.id}`}
+          traffic={place.traffic}
+          clock={clock}
+        />
       : null}
       <AlertsSection
         engine={engine}

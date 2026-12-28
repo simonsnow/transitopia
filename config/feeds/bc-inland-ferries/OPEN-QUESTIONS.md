@@ -6,3 +6,5 @@ Current assumptions are recorded in `config/feeds/bc-inland-ferries/feed.json` a
    - *Assumption:* it ends on 2027-06-20 and runs the same every day; transcribe the summer schedule, including the MV Balfour's extra sailings, when published (`config/feeds/bc-inland-ferries/gtfs/`).
 2. **How big and fast is the MV Osprey 2000?** The government page gives capacity but not dimensions or cruising speed.
    - *Guess:* 75 m by 18 m, cruising near 18 km/h (`config/operators/bc-mott/operator.json`).
+3. **From how many waiting vehicles is a terminal busy?** The webcam count (`feed.json` → `webcams`) misses vehicles hidden behind others, more so in a full lot, and has only been checked on quiet winter days (20 or fewer waiting, 2026-12-27/28).
+   - *Guess:* "moderate" from 15 counted and "busy" from 35, against the 80 the Osprey 2000 holds. Compare with images from a summer weekend, when sailings fill up.

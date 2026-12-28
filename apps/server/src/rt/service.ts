@@ -4,6 +4,7 @@
 // The live endpoints and the per-date files they point to (apps/server/README.md#live-endpoints):
 //
 //   GET /feeds/<id>/live                          a feed's live sources in one shared, edge-cached response
+//   GET /feeds/<id>/webcams/<camera>/<v>.jpg       a terminal webcam's image (immutable)
 //   GET /feeds/<id>/days/<YYYYMMDD>/ais           its vessels' AIS fixes recorded for a service date so far
 //   GET /feeds/<id>/days/<YYYYMMDD>/changes       a service date's service changes and alerts (current)
 //   GET /feeds/<id>/days/<YYYYMMDD>/changes/<v>.json   a version of them (immutable)
@@ -47,6 +48,8 @@ import {
   type AisDayResponse,
 } from "@transitopia/transit-core/ais/fixes.ts";
 import type { AisFix } from "@transitopia/transit-core/ais/match.ts";
+import { Webcams, type FindVehicles } from "./webcams.ts";
+import { vehicleFinder } from "./vehicle-detector.ts";
 import { Recorder } from "./recorder.ts";
 import { LiveDispatcher, type LiveDispatchOptions } from "./dispatch.ts";
 import type { Store } from "../store.ts";
@@ -164,6 +167,8 @@ export interface RtServiceOptions {
   apiKey?: string | null;
   /** Override the Open Waters key lookup; null means no key (no AIS feed). */
   aisApiKey?: string | null;
+  /** Finds vehicles in a webcam image (default: the configured detector). For tests. */
+  findVehicles?: FindVehicles | undefined;
   /** Where AIS fixes go: each feed's under <aisHistoryDir>/<feed>/. */
   aisHistoryDir?: string;
   /** Live dispatch (apps/server/README.md#live-dispatch): on by default; false disables it, an object configures it. */
@@ -216,6 +221,9 @@ export class RtService {
     string,
     { cfg: FeedAis; stream: AisFeed | undefined }
   >();
+  /** Each feed's terminal webcams (feed.json → webcams), by feed id. */
+  readonly webcams = new Map<string, Webcams>();
+  private poll: boolean;
   /** The one Open Waters connection every feed's vessels come in on, when this process streams. */
   private aisStream: AisStream | undefined;
   private log: (msg: string) => void;
@@ -244,6 +252,18 @@ export class RtService {
     this.onLead = opts.onLead;
     if (opts.forwardTo) this.leaderUrl = opts.forwardTo.replace(/\/$/, "");
     const poll = !opts.forwardTo && (opts.poll ?? true);
+    this.poll = poll;
+    for (const feed of opts.feeds ?? [])
+      if (feed.webcams)
+        this.webcams.set(
+          feed.id,
+          new Webcams({
+            feed: feed.id,
+            cfg: feed.webcams,
+            find: opts.findVehicles ?? vehicleFinder(feed.webcams.detector),
+            log: (m) => this.log(`${feed.id} webcams: ${m}`),
+          }),
+        );
     for (const feed of opts.feeds ?? [parseFeed(translinkFeed)]) {
       const rt = feed.realtime;
       if (!rt) continue;
@@ -357,7 +377,11 @@ export class RtService {
     }
     const polls = [...this.pollers.values()].some((p) => p.polling);
     const streams = [...this.aisFeeds.values()].some((a) => a.stream);
-    if ((polls || streams || this.store) && !(await this.acquireLeadership()))
+    const watches = this.poll && this.webcams.size > 0;
+    if (
+      (polls || streams || watches || this.store)
+      && !(await this.acquireLeadership())
+    )
       return;
     await this.lead();
   }
@@ -380,6 +404,7 @@ export class RtService {
     }
     await this.aisStream?.start();
     for (const p of this.pollers.values()) await p.start();
+    if (this.poll) for (const w of this.webcams.values()) w.start();
   }
 
   /** Stop everything; resolves once the pollers' work under way has finished (nothing writes after). */
@@ -390,7 +415,10 @@ export class RtService {
     this.aisStream?.stop();
     if (this.leaderRetry) clearTimeout(this.leaderRetry);
     void this.leaderLock?.release();
-    await Promise.all([...this.pollers.values()].map((p) => p.stop()));
+    await Promise.all([
+      ...[...this.pollers.values()].map((p) => p.stop()),
+      ...[...this.webcams.values()].map((w) => w.stop()),
+    ]);
   }
 
   /** Relay a request to the leader process. */
@@ -577,6 +605,8 @@ export class RtService {
       const next = a.stream?.nextBatchAt();
       if (next !== undefined) due.push(next);
     }
+    const w = this.webcams.get(feed);
+    if (w) r.sources["traffic"] = w.section(now);
     if (due.length) r.nextAt = Math.min(...due);
     return r;
   }
@@ -645,6 +675,25 @@ export class RtService {
     if (!this.feeds.has(feed)) return json(404, { error: "No such feed" });
     if (rest === "/live")
       return this.liveResult(await this.liveFeed(feed, now), now);
+    const cam = /^\/webcams\/([a-z0-9-]+)\/([0-9a-f]+)\.jpg$/.exec(rest);
+    if (cam) {
+      const image = this.webcams.get(feed)?.image(cam[1]!, cam[2]!);
+      return image ?
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "image/jpeg",
+              ...CORS,
+              "Cache-Control": "public, max-age=86400, immutable",
+            },
+            body: image,
+          }
+        : json(
+            404,
+            { error: "No such image" },
+            { "Cache-Control": "no-store" },
+          );
+    }
     const day = /^\/days\/(\d{8})\/(ais|changes(?:\/([0-9a-f]+)\.json)?)$/.exec(
       rest,
     );
@@ -792,6 +841,9 @@ export class RtService {
       ),
       ais: Object.fromEntries(
         [...this.aisFeeds].map(([id, a]) => [id, a.stream?.status() ?? null]),
+      ),
+      webcams: Object.fromEntries(
+        [...this.webcams].map(([id, w]) => [id, w.status(now)]),
       ),
     };
   }
