@@ -1,7 +1,8 @@
 // A feed_info.txt for a GTFS feed published without one (config/feeds/<feed>/feed.json →
-// static.feedInfo: "calendar"): the validity range from its calendar, and a version from the start
-// date and what the feed holds. Every reader downstream (fetch-gtfs's archive, build-schedule, the
-// manifest) then works as for any other feed. See packages/transit-core/DESIGN.md#timetables.
+// static.feedInfo): the validity range from its calendar, and a version from the start date and
+// either what the feed holds ("calendar") or when it was published ("if-missing"). Every reader
+// downstream (fetch-gtfs's archive, build-schedule, the manifest) then works as for any other feed.
+// See packages/transit-core/DESIGN.md#timetables.
 
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -40,12 +41,30 @@ export async function calendarRange(
   return start && end ? { start, end } : undefined;
 }
 
+const MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(" ");
+
+/**
+ * A version in TransLink's own form (26SEP_20261211: the start's month, then the date published),
+ * with the time published. Versions with the same start date are ordered as strings (feedForDate),
+ * so a later export is newer, among these and TransLink's own alike.
+ */
+function publishedVersion(start: string, published: Date): string {
+  const month = MONTHS[Number(start.slice(4, 6)) - 1];
+  const at = published.toISOString().replace(/[-:]|\.\d+/g, "");
+  return `${start.slice(2, 4)}${month}_${at}`;
+}
+
 /**
  * The feed_info.txt row for a feed without one: its calendar's range, and the version
  * "<start>-<hash>", the hash being of its files (`zipSignature`), so the same timetable always gets
- * the same version and a changed one a new version, even from the same start date.
+ * the same version and a changed one a new version, even from the same start date. Those versions
+ * have no order among themselves, so a feed that publishes several with the same start date gives
+ * when it was `published`, for a version that does (`publishedVersion`).
  */
-export async function feedInfoFromCalendar(zipPath: string): Promise<Row> {
+export async function feedInfoFromCalendar(
+  zipPath: string,
+  published?: Date,
+): Promise<Row> {
   const range = await calendarRange(zipPath);
   if (!range) throw new Error(`${zipPath}: no service dates in its calendar`);
   const hash = createHash("sha256")
@@ -59,8 +78,17 @@ export async function feedInfoFromCalendar(zipPath: string): Promise<Row> {
     feed_lang: agency?.agency_lang ?? "",
     feed_start_date: range.start,
     feed_end_date: range.end,
-    feed_version: `${range.start}-${hash}`,
+    feed_version:
+      published ?
+        publishedVersion(range.start, published)
+      : `${range.start}-${hash}`,
   };
+}
+
+/** Whether a feed has a feed_info.txt with the version and dates the archive needs. */
+export async function hasFeedInfo(zipPath: string): Promise<boolean> {
+  const [info] = await collect(zipPath, "feed_info.txt");
+  return !!(info?.feed_version && info.feed_start_date && info.feed_end_date);
 }
 
 async function collect(zipPath: string, name: string): Promise<Row[]> {

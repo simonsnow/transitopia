@@ -14,9 +14,10 @@
   ],
   "dataset": "translink-gtfs",
   "static": {
-    "$comment": "The undated zip is the latest feed and serves the same file as its dated History/ snapshot (fetched daily: not part of the Open API budget).",
+    "$comment": "The undated zip is the latest feed and serves the same file as its dated History/ snapshot (fetched daily: not part of the Open API budget). Its exports from 2026-12-18 on have no feed_info.txt (26SEP_20261211 was the last with one) and hold two schedule periods, the current one and the next (signup_periods.txt): fetch-gtfs writes one when it's missing (packages/transit-core/DESIGN.md#timetables).",
     "url": "https://gtfs-static.translink.ca/gtfs/google_transit.zip",
-    "historyUrl": "https://gtfs-static.translink.ca/gtfs/History/{date}/google_transit.zip"
+    "historyUrl": "https://gtfs-static.translink.ca/gtfs/History/{date}/google_transit.zip",
+    "feedInfo": "if-missing"
   },
   "realtime": {
     "$comment": "TransLink's GTFS-realtime (buses only: no SkyTrain, SeaBus or West Coast Express), polled by the server's leader only (apps/server/README.md#real-time-service). The key (TRANSLINK_API_KEY, in the environment or .secrets) never leaves the server.",

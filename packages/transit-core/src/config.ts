@@ -628,8 +628,10 @@ const feed = z.strictObject({
       /**
        * For a feed published without feed_info.txt: fetch-gtfs writes one, its dates from the
        * calendar and its version "<start>-<hash of its files>" (packages/data/src/gtfs-feed-info.ts).
+       * "if-missing" is for a feed that has one only sometimes (TransLink): its own is kept, and one
+       * written for it is versioned by when the zip was published, "26SEP_20261224T163714Z".
        */
-      feedInfo: z.literal("calendar").exactOptional(),
+      feedInfo: z.enum(["calendar", "if-missing"]).exactOptional(),
     }),
     z.strictObject({
       /**
