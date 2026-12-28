@@ -76,6 +76,11 @@ import { PLAN_TILE_LAYERS } from "@transitopia/transit-core/plan/tiles.ts";
 import { RtClient, type RtMode } from "./rt.ts";
 import { AisClient } from "./ais.ts";
 import { LivePoller } from "./live.ts";
+import {
+  sectionOf,
+  type TerminalTraffic,
+} from "@transitopia/transit-core/rt/live.ts";
+import { stopsOf } from "@transitopia/transit-core/schedule/departures.ts";
 import type { FeedConfig } from "./config.ts";
 import { feedIds, type FeedIds } from "./layers/ids.ts";
 import {
@@ -86,6 +91,7 @@ import {
   NO_SHARED_STOPS,
   removeSources,
   setFerryPair,
+  setStationTraffic,
   setRouteColors,
   type SharedStops,
 } from "./layers/static.ts";
@@ -167,6 +173,10 @@ export class FeedSlot {
     { plan: ServicePlan; view: Bounds; lines: ReadonlySet<string> } | undefined;
   /** Its live endpoint's poll (GET /feeds/<id>/live): buses, service changes and AIS. */
   readonly live: LivePoller;
+  /** Its terminals' traffic now, by stop id (webcams); none away from the present. */
+  traffic: Readonly<Record<string, TerminalTraffic>> | undefined;
+  /** The traffic last marked on the map's terminals (`syncTraffic`). */
+  private trafficShown: { of: unknown; plan: ServicePlan } | undefined;
   /** The rail network's track, where the feed runs on one, once loaded. */
   tracks: InfraCollection | undefined;
   /** The plan its layers were last drawn for: the displayed date's, with the trips loaded so far. */
@@ -244,14 +254,21 @@ export class FeedSlot {
     // SeaBus: AIS fixes anchor the timetable (packages/transit-core/DESIGN.md#seabus-ais).
     this.ais = new AisClient(api, config, () => this.live.fresh);
     // Only a feed with live sources has a live endpoint to poll.
-    const live = config.feed.realtime || config.feed.ais;
+    const live = config.feed.realtime || config.feed.ais || config.feed.webcams;
     this.live = new LivePoller(api && live && `${api}live`, config.rt, {
       onResponse: (r, receivedAt) => {
         this.rt.acceptLive(r, receivedAt);
         this.ais.acceptLive(r);
+        this.traffic = sectionOf(r, "traffic", "traffic")?.terminals;
       },
-      onError: (error, missing) => this.rt.liveFailed(error, missing),
-      onStop: () => this.rt.liveStopped(),
+      onError: (error, missing) => {
+        this.rt.liveFailed(error, missing);
+        this.traffic = undefined;
+      },
+      onStop: () => {
+        this.rt.liveStopped();
+        this.traffic = undefined;
+      },
     });
     // Schedule estimates for buses stop at stops, using the same travel-time profile as live
     // prediction. Only a feed with GTFS-RT has one (build-rt-profile learns it from recordings).
@@ -601,6 +618,7 @@ export class FeedSlot {
     this.railFocusFor = undefined;
     this.shapesFocusFor = undefined;
     this.ferryPair = undefined;
+    this.trafficShown = undefined;
     // SkyTrain's track, in the tiles of a feed with track-level rail (they replace its GTFS shapes).
     addTrackLayers(map, ids, pp.plan, opts.theme);
     applyTrackFilter(map, ids, this.hidden);
@@ -962,5 +980,34 @@ export class FeedSlot {
       this.ferryPair = pair;
       setFerryPair(map, this.ids, pair ?? undefined);
     }
+  }
+
+  /** The traffic at the first of these stops with webcams, while the map shows the present. */
+  trafficAt(stops: ReadonlySet<string>): TerminalTraffic | undefined {
+    for (const id of stops) {
+      const t = this.traffic?.[id];
+      if (t) return t;
+    }
+    return undefined;
+  }
+
+  /** Colour the terminals' markers by their traffic (when it or the plan drawn changes). */
+  syncTraffic(map: MlMap | undefined): void {
+    const plan = this.shown?.plan;
+    if (!map || !plan || !this.config.feed.webcams) return;
+    if (
+      this.trafficShown?.of === this.traffic
+      && this.trafficShown?.plan === plan
+    )
+      return;
+    if (!map.getSource(this.ids.stations)) return;
+    this.trafficShown = { of: this.traffic, plan };
+    for (const s of plan.stations)
+      setStationTraffic(
+        map,
+        this.ids,
+        s.id,
+        this.trafficAt(stopsOf(plan, s.id))?.level,
+      );
   }
 }

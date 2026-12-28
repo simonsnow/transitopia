@@ -3,6 +3,7 @@
 // (packages/transit-core/DESIGN.md#plan-tiles), and stations, bus exchanges and bus stops, drawn from the
 // plan as GeoJSON.
 
+import type { TrafficLevel } from "@transitopia/transit-core/rt/live.ts";
 import type { FeatureCollection } from "geojson";
 import type {
   GeoJSONSource,
@@ -41,6 +42,15 @@ import { addFeedLayer } from "./order.ts";
 // Every source and layer here is a feed's (`FeedIds`: its plan's tiles are its `lines`), named by
 // `ids.layer`; the names below are within a feed.
 
+/** A station's feature state: its `TrafficLevel`, if known. */
+const TRAFFIC = "traffic";
+const TRAFFIC_LEVELS = ["quiet", "moderate", "busy"] as const;
+/** How busy a terminal is, on its marker and card: legible on both themes, and to the colour-blind by lightness. */
+export const TRAFFIC_COLORS: Record<TrafficLevel, string> = {
+  quiet: "#2e9e6b",
+  moderate: "#f2b134",
+  busy: "#c62f3b",
+};
 const TICK_IMAGE = "bus-stop-tick";
 /** The tick image's bar length (image px) and pixel ratio: the bar is TICK_BAR_PX / TICK_PIXEL_RATIO px long at icon-size 1. */
 const TICK_BAR_PX = 20;
@@ -558,6 +568,8 @@ export function addStaticLayers(
   const stations: GeoJSONSourceSpecification = {
     type: "geojson",
     data: stationsGeoJson(plan),
+    // Its traffic is feature state (setStationTraffic).
+    promoteId: "id",
   };
   const shown = map.getStyle()?.sources[ids.lines];
   if (shown && "url" in shown && shown.url === tiles) {
@@ -1103,12 +1115,22 @@ export function addStaticLayers(
       ],
     },
   });
+  // Coloured by its traffic, and larger so the colour shows.
+  const hasTraffic: ExpressionSpecification = [
+    "to-boolean",
+    ["feature-state", TRAFFIC],
+  ];
   add({
     id: L("stations"),
     type: "circle",
     source: ids.stations,
     paint: {
-      "circle-color": casing,
+      "circle-color": [
+        "match",
+        ["coalesce", ["feature-state", TRAFFIC], ""],
+        ...TRAFFIC_LEVELS.flatMap((l) => [l, TRAFFIC_COLORS[l]]),
+        casing,
+      ] as unknown as ExpressionSpecification,
       "circle-stroke-color": text,
       "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 9, 1, 14, 2],
       "circle-radius": [
@@ -1116,11 +1138,11 @@ export function addStaticLayers(
         ["linear"],
         ["zoom"],
         9,
-        ["case", ["get", "interchange"], 3, 2],
+        ["case", hasTraffic, 5, ["get", "interchange"], 3, 2],
         14,
-        ["case", ["get", "interchange"], 7, 5],
+        ["case", hasTraffic, 9, ["get", "interchange"], 7, 5],
         17,
-        ["case", ["get", "interchange"], 10, 8],
+        ["case", hasTraffic, 12, ["get", "interchange"], 10, 8],
       ],
     },
   });
@@ -1213,6 +1235,19 @@ export function setFerryPair(
   pair: string | undefined,
 ): void {
   map.setGlobalStateProperty(ids.state(FERRY_PAIR), pair ?? null);
+}
+
+/** Colour a station's marker by the traffic waiting there, or not (undefined). */
+export function setStationTraffic(
+  map: MlMap,
+  ids: FeedIds,
+  station: string,
+  level: TrafficLevel | undefined,
+): void {
+  map.setFeatureState(
+    { source: ids.stations, id: station },
+    { [TRAFFIC]: level ?? null },
+  );
 }
 
 /** Sources addStaticLayers adds. */

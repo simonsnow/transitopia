@@ -49,6 +49,40 @@ export interface LiveAisSection extends DataSection {
   data: AisRow[];
 }
 
+/** How busy a terminal is, by the car spaces those waiting take. */
+export type TrafficLevel = "quiet" | "moderate" | "busy";
+
+/** A terminal's traffic, estimated from its webcams' latest images. */
+export interface TerminalTraffic {
+  /** Undefined when no image is recent and clear enough to tell. */
+  level?: TrafficLevel;
+  /** Car spaces those waiting take (a semi, 3 or 4), over the cameras that count. */
+  spaces?: number;
+  /** Car spaces on a sailing, where known. */
+  sailingHolds?: number;
+  /** When the oldest image counted was taken (epoch ms). */
+  at?: number;
+  cameras: TerminalCamera[];
+}
+
+export interface TerminalCamera {
+  id: string;
+  name: string;
+  /** The camera's own page. */
+  page: string;
+  /** The latest image, relative to the API base (immutable), and when it was taken (epoch ms). */
+  image?: string;
+  at?: number;
+  /** Car spaces taken by those waiting in it. */
+  spaces?: number;
+}
+
+/** Traffic at a feed's terminals (apps/server/README.md#terminal-webcams), by GTFS stop_id. */
+export interface LiveTrafficSection extends DataSection {
+  kind: "traffic";
+  terminals: Record<string, TerminalTraffic>;
+}
+
 /** A version of a per-date file, and where to fetch it (relative to the API base; immutable). */
 export interface VersionPointer {
   version: string;
@@ -69,6 +103,7 @@ export type LiveDispatchSection = PointerSection<"dispatch">;
 export type LiveSection =
   | LiveVehiclesSection
   | LiveAisSection
+  | LiveTrafficSection
   | LiveChangesSection
   | LiveDispatchSection;
 
@@ -78,7 +113,7 @@ export interface LiveResponse {
   nextAt: number | null;
   /**
    * By source id. A feed's: "vehicles" and "changes" where it has real time, "ais" where its vessels
-   * report AIS. A rail network's: "dispatch".
+   * report AIS, "traffic" where its terminals have webcams. A rail network's: "dispatch".
    */
   sources: Record<string, LiveSection>;
 }

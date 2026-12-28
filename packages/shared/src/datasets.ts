@@ -12,6 +12,7 @@ export type DatasetId =
   | "bc-transit-gtfs-rt"
   | "bc-ferries-gtfs"
   | "bc-inland-ferries"
+  | "drivebc"
   | "hullo-gtfs"
   | "calgary-transit-gtfs"
   | "calgary-transit-gtfs-rt"
@@ -142,6 +143,17 @@ export const DATASETS: Record<DatasetId, Dataset> = {
     legend:
       "Inland ferry schedules transcribed by Transitopia from the Government of British Columbia's published timetables.",
     url: "https://www2.gov.bc.ca/gov/content/transportation/passenger-travel/water-travel/inland-ferries",
+  },
+  drivebc: {
+    id: "drivebc",
+    credit: "Webcams: DriveBC",
+    legend:
+      "Contains information licensed under the Open Government Licence – British Columbia (DriveBC webcams).",
+    url: "https://www.drivebc.ca/",
+    license: {
+      name: "Open Government Licence – British Columbia",
+      url: "https://www2.gov.bc.ca/gov/content/data/policy-standards/open-data/open-government-licence-bc",
+    },
   },
   // Hullo publishes no terms for its GTFS (DATA-LICENSES.md): the credit names it, no license.
   "hullo-gtfs": {

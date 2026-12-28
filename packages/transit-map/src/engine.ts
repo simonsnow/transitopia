@@ -2357,7 +2357,7 @@ export class TransitEngine {
     const slot = this.placeSlot();
     const pp = slot?.shown;
     if (!this.place || !slot || !pp) return undefined;
-    return placeSnapshot(this.place, {
+    const snap = placeSnapshot(this.place, {
       pp,
       t,
       vehicles: this.lastVehicles,
@@ -2367,9 +2367,14 @@ export class TransitEngine {
       segment: () => this.segmentInfo(),
       lineAlerts: (routeKey) => slot.lineAlertsAt(routeKey, t),
       stopAlerts: (stops) => slot.stopAlertsAt(stops, t),
+      stopTraffic: (stops) => slot.trafficAt(stops),
       foreign: this.foreignBays(slot, this.place),
       foreignParent: this.foreignParent(slot, this.place),
     });
+    const webcams = slot.config.feed.webcams?.dataset;
+    return snap?.kind === "station" && snap.traffic && webcams ?
+        { ...snap, datasets: [...snap.datasets, webcams] }
+      : snap;
   }
 
   /**
@@ -2872,6 +2877,7 @@ export class TransitEngine {
         groups[kind] = { out, t, at };
       }
       slot.syncFerryPair(this.styleReady ? this.map : undefined, t);
+      slot.syncTraffic(this.styleReady ? this.map : undefined);
       const bus = groups.bus!.out;
       const other = groups.other!.out;
       return {
@@ -2997,6 +3003,10 @@ export class TransitEngine {
     // AIS fixes moved a vessel in view.
     if (vehicles.some((v) => v.mode === "ferry" && aisFeeds.has(v.feed)))
       out.push("openwaters");
+    // Terminals are coloured by what their webcams show.
+    for (const s of shown)
+      if (s.traffic && s.config.feed.webcams)
+        out.push(s.config.feed.webcams.dataset);
     // The track network is imported from OpenStreetMap plus our overrides; corrections are ours.
     if (shown.some((s) => s.tracks)) out.push("osm", "transitopia");
     return out;
