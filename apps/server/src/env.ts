@@ -18,7 +18,7 @@ export interface ServerEnv {
   /** postgres://… (DATABASE_URL); without it, the local database (npm run db:up). */
   databaseUrl: string;
   /**
-   * Poll TransLink and aisstream.io with the keys in the environment or .secrets. Off unless set:
+   * Poll TransLink and Open Waters (AIS) with the keys in the environment or .secrets. Off unless set:
    * every poll spends the key's daily budget, which production needs (docs/DESIGN.md#upstream-request-budget).
    */
   poll: boolean;

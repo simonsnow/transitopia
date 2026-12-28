@@ -2996,7 +2996,7 @@ export class TransitEngine {
     ]);
     // AIS fixes moved a vessel in view.
     if (vehicles.some((v) => v.mode === "ferry" && aisFeeds.has(v.feed)))
-      out.push("aisstream");
+      out.push("openwaters");
     // The track network is imported from OpenStreetMap plus our overrides; corrections are ours.
     if (shown.some((s) => s.tracks)) out.push("osm", "transitopia");
     return out;

@@ -23,5 +23,5 @@ export function secret(name: string): string | undefined {
   return undefined;
 }
 
-export const aisstreamApiKey = (): string | undefined =>
-  secret("AISSTREAM_API_KEY");
+export const openWatersApiKey = (): string | undefined =>
+  secret("OPENWATERS_API_KEY");

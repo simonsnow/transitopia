@@ -17,7 +17,7 @@ R2 bucket names are per account, so a copy can keep `transitopia-maps`, `transit
 
 - A domain on Cloudflare.
 - A VM with **4 GB of RAM** or more and Docker ([README.md → Sizing](README.md#sizing)). Set `SERVER_MEM_LIMIT` in `infra/.env` (default `3g`) if the VM runs other services. Disk grows by roughly 250 MB a day with every feed recorded (observed stop times are kept indefinitely), so plan for a larger volume within months.
-- Your own upstream keys: a [TransLink API key](https://www.translink.ca/about-us/doing-business-with-translink/app-developer-resources) (1,000 requests a day, per key) and an [aisstream.io](https://aisstream.io) key (3 connections per account; the server holds one per feed with vessels: SeaBus and BC Ferries). BC Transit, BC Ferries' schedule and BC's inland ferries need no key.
+- Your own upstream keys: a [TransLink API key](https://www.translink.ca/about-us/doing-business-with-translink/app-developer-resources) (1,000 requests a day, per key) and an [Open Waters](https://openwaters.io/api/ais/) token for ship positions (free for non-commercial sites; the server holds one connection for every feed with vessels). BC Transit, BC Ferries' schedule and BC's inland ferries need no key.
 
 ## 1. Cloudflare: storage and the site
 

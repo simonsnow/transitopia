@@ -9,7 +9,7 @@ flowchart LR
   subgraph Sources["Upstream sources"]
     GTFS["GTFS static<br/>TransLink, BC Transit (tmix.se), ferries"]
     RT["GTFS-realtime<br/>TransLink (keyed, 1,000/day), BC Transit"]
-    AIS["aisstream.io<br/>SeaBus, BC Ferries"]
+    AIS["Open Waters<br/>SeaBus, BC Ferries"]
     OSM["Overpass / Geofabrik<br/>OSM roads, rail, cycling"]
   end
 
@@ -81,7 +81,7 @@ Set this on the VM first: `cd /opt/transitopia && C="-f infra/compose.yml -f inf
 | Data didn't update / new feed has no data | The server's data build failed | `docker compose $C logs server \| grep '\[jobs\] data' \| tail -40`. A failed build retries an hour later; today's runs are in `job_runs` |
 | Build fails: "Two routes have the key …" | An archived GTFS version has routes the feed's config doesn't expect (e.g. left from an older merged feed) | `var/raw/gtfs/<feed>/`: move the offending version, and its plan in `var/public/data/feeds/<feed>/`, aside |
 | SkyTrain trains odd: teleports, stuck, wrong platforms | Track or dispatch data | `npm run validate:infra`, `npm run validate:plan` locally; `config/networks/skytrain/` |
-| SeaBus or ferries not following AIS | aisstream key or vessel list | `/rt/status` (AIS section); `ais` in `config/feeds/<feed>/feed.json` |
+| SeaBus or ferries not following AIS | Open Waters token or vessel list | `/rt/status` (AIS section); `ais` in `config/feeds/<feed>/feed.json` |
 | Basemap or cycling map missing | Their GitHub workflows, or the tile worker | Actions → Build Basemap / Build Cycling Map; `ALLOWED_ORIGINS` in the worker |
 | Times off by an hour | Old tzdata in the runtime | The server refuses to start (`timezoneChecks`); locally see CLAUDE.md → Workflow |
 

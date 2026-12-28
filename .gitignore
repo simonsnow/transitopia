@@ -28,7 +28,7 @@ dist-ssr
 
 # Transit data: downloads, recordings and pipeline build output (see packages/data/src/paths.ts)
 var/
-# API keys (TRANSLINK_API_KEY=…, AISSTREAM_API_KEY=…); read only by the server and pipelines
+# API keys (TRANSLINK_API_KEY=…, OPENWATERS_API_KEY=…); read only by the server and pipelines
 .secrets
 .wrangler/
 # Server deployment secrets (from infra/.env.example)

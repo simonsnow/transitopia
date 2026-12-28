@@ -107,7 +107,7 @@ const service = new RtService({
 });
 if (!env.poll && !env.forwardTo)
   log(
-    "Not polling any feed or aisstream.io (set RT_POLL=1 to, which spends their daily budgets; "
+    "Not polling any feed or Open Waters (AIS) (set RT_POLL=1 to, which spends their daily budgets; "
       + "or RT_FORWARD_TO=https://api.transitopia.org to use production's live data)",
   );
 

@@ -87,7 +87,7 @@ ufw enable
 ```
 
 Only Cloudflare may open connections to the containers: `infra/firewall/` in this repo. Containers'
-own outgoing connections (TransLink, aisstream.io, R2) are unaffected, and if Cloudflare's lists
+own outgoing connections (TransLink, Open Waters, R2) are unaffected, and if Cloudflare's lists
 can't be fetched, the ports stay closed to everyone. Clone the repo (as `deploy`; step 10
 configures it) and install the script and its service:
 
@@ -210,7 +210,7 @@ chmod 600 infra/certs/*
 Fill in `infra/.env`:
 
 - A long random `POSTGRES_PASSWORD` (`openssl rand -hex 32`), `TRANSLINK_API_KEY`,
-  `AISSTREAM_API_KEY`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` (step 8), and
+  `OPENWATERS_API_KEY`, `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` (step 8), and
   `ADMIN_GITHUB_LOGINS`.
 - The `RCLONE_CONFIG_R2_*` lines: the R2 endpoint and the server's token (step 7). The remote's
   name (`r2`) must match `DATA_PUBLISH_REMOTE`, `MAPS_PUBLISH_REMOTE` and `ARCHIVE_REMOTE`.

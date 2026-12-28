@@ -1,7 +1,7 @@
-// AIS feed (packages/transit-core/DESIGN.md#seabus-ais): one WebSocket to aisstream.io per leader
-// process (AisStream), subscribed to every feed's vessels and bounding boxes, which hands each fix
-// to its vessel's feed (AisFeed). aisstream.io allows 3 connections per account (DATA-LICENSES.md),
-// so feeds share the one. Each feed's fixes are kept in memory for the last two days, recorded in
+// AIS feed (packages/transit-core/DESIGN.md#seabus-ais): one WebSocket to Open Waters per leader
+// process (AisStream), subscribed to every feed's vessels, which hands each fix
+// to its vessel's feed (AisFeed). Open Waters allows 2 streams per personal token
+// (DATA-LICENSES.md), so feeds share the one. Each feed's fixes are kept in memory for the last two days, recorded in
 // batches with the RT recorder format (var/ais-history/<feed>/, same hourly files and coverage
 // index), and served per service date (dayFile) and as a trailing window for the live endpoint
 // (liveWindow), both by batch time so the two meet without a gap. Client requests never touch the
@@ -25,7 +25,23 @@ import {
 import { serverConfig } from "../config.ts";
 import { hourKey, type Recorder } from "./recorder.ts";
 
-const URL = "wss://stream.aisstream.io/v0/stream";
+const URL = "wss://ais.openwaters.io/v1/stream";
+
+/** Connect to Open Waters. Without a key, it allows 10 vessels or 100 square degrees. */
+export function connectOpenWaters(apiKey?: string): WebSocket {
+  // Node's WebSocket takes headers, which the DOM's types (the pipelines' have them) don't know.
+  const NodeWebSocket = WebSocket as unknown as new (
+    url: string,
+    options: { headers: Record<string, string> },
+  ) => WebSocket;
+  return new NodeWebSocket(URL, {
+    headers: {
+      "User-Agent": "Transitopia (+https://www.transitopia.org)",
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+    },
+  });
+}
+
 /** Keep this much history in memory (ms); older dates are read from the recorder's files. */
 const MEMORY_MS = 48 * 3_600_000;
 const PAST_DATES_CACHED = 7;
@@ -63,21 +79,22 @@ export interface AisStreamOptions {
   apiKey: string;
   log?: (msg: string) => void;
   /** For tests. */
-  connect?: (url: string) => Socket;
+  connect?: () => Socket;
 }
 
-/** The one aisstream.io connection, shared by every feed with vessels (`add`). */
+/** The one Open Waters connection, shared by every feed with vessels (`add`). */
 export class AisStream {
   private feeds: AisFeed[] = [];
-  /** Each vessel's feed, by MMSI. */
+  /** Each vessel's feed, by MMSI, and its name (position reports don't carry one). */
   private byMmsi = new Map<string, AisFeed>();
+  private names = new Map<string, string>();
   private socket: Socket | undefined;
   private running = false;
   private backoffS = MIN_BACKOFF_S;
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** Drops the connection when it goes silent (`watchSilence`). */
   private silenceTimer: ReturnType<typeof setTimeout> | undefined;
-  /** The last position report, or the first subscription's confirmation before there is one. */
+  /** The last position report, or the first connection's welcome before there is one. */
   private lastMessageAt: number | undefined;
   private lastError: string | undefined;
   private messages = 0;
@@ -90,10 +107,13 @@ export class AisStream {
     this.log = opts.log ?? ((m) => console.log(`[ais] ${m}`));
   }
 
-  /** A feed's vessels and bounding box join the subscription (before `start`). */
+  /** A feed's vessels join the subscription (before `start`). */
   add(feed: AisFeed): void {
     this.feeds.push(feed);
-    for (const v of feed.cfg.vessels) this.byMmsi.set(v.mmsi, feed);
+    for (const v of feed.cfg.vessels) {
+      this.byMmsi.set(v.mmsi, feed);
+      this.names.set(v.mmsi, v.name);
+    }
     feed.stream = this;
   }
 
@@ -129,16 +149,17 @@ export class AisStream {
 
   private connect(): void {
     if (!this.running) return;
-    const socket = (this.opts.connect ?? ((url) => new WebSocket(url)))(URL);
+    const socket = (
+      this.opts.connect ?? (() => connectOpenWaters(this.opts.apiKey))
+    )();
     this.socket = socket;
     this.watchSilence(socket);
     socket.addEventListener("open", () => {
       socket.send(
         JSON.stringify({
-          APIKey: this.opts.apiKey,
-          BoundingBoxes: this.feeds.map((f) => f.cfg.boundingBox),
-          FiltersShipMMSI: [...this.byMmsi.keys()],
-          FilterMessageTypes: ["PositionReport"],
+          // Not the feeds' boxes: they'd add every other vessel in them (`accept` applies them).
+          type: "subscribe",
+          mmsi: [...this.byMmsi.keys()].map(Number),
         }),
       );
     });
@@ -197,7 +218,7 @@ export class AisStream {
           : (data as ArrayBuffer),
         ).toString("utf8")
       );
-    let msg: { MessageType?: string; error?: string };
+    let msg: { type?: string; error?: string; source?: string };
     try {
       msg = JSON.parse(text);
     } catch {
@@ -211,7 +232,7 @@ export class AisStream {
       this.log(`Upstream error: ${this.lastError}`);
       return;
     }
-    if (msg.MessageType === "SubscriptionConfirmation") {
+    if (msg.type === "welcome") {
       if (!this.connected)
         this.log(`Connected; tracking ${this.byMmsi.size} vessels`);
       this.connected = true;
@@ -220,12 +241,14 @@ export class AisStream {
       this.lastMessageAt ??= Date.now();
       return;
     }
+    const fix = parseAisMessage(msg, this.names);
+    if (!fix || serverConfig.aisExcludeSources.includes(msg.source ?? ""))
+      return;
     this.lastMessageAt = Date.now();
-    // Not on confirmation: while connections are confirmed but bring nothing, retries keep slowing.
+    // Not on welcome: while connections open but bring nothing, retries keep slowing.
     this.backoffS = MIN_BACKOFF_S;
     this.watchSilence(socket);
-    const fix = parseAisMessage(msg, new Set(this.byMmsi.keys()));
-    if (fix) this.byMmsi.get(fix.mmsi)?.accept(fix);
+    this.byMmsi.get(fix.mmsi)?.accept(fix);
   }
 }
 
@@ -294,9 +317,15 @@ export class AisFeed {
     };
   }
 
-  /** A fix of one of its vessels, from the stream. */
+  /** A fix of one of its vessels, from the stream; ignored outside the feed's bounding box. */
   accept(fix: AisFix): void {
     if (!this.running) return;
+    const [[lat1, lon1], [lat2, lon2]] = this.opts.cfg.boundingBox;
+    if (
+      (fix.lat - lat1) * (fix.lat - lat2) > 0
+      || (fix.lon - lon1) * (fix.lon - lon2) > 0
+    )
+      return;
     this.fixes.push(fix);
     this.pending.push(fix);
   }

@@ -1,4 +1,4 @@
-// AIS fixes: parsing aisstream.io messages, the compact wire format of the day files and the live
+// AIS fixes: parsing Open Waters events, the compact wire format of the day files and the live
 // endpoint, and which fixes belong to a service date. Shared by the RT service and the browser (packages/transit-core/DESIGN.md#seabus-ais).
 
 import type { RtVehicle } from "../rt/types.ts";
@@ -10,37 +10,28 @@ const KN = 1852 / 3600;
 const SOG_NA = 102.3;
 const COG_NA = 360;
 
-/** A fix from an aisstream.io PositionReport message for one of `mmsis`, else undefined. */
+/**
+ * A fix from an Open Waters position report event (https://openwaters.io/api/ais/) for one of
+ * `vessels` (MMSI → name), else undefined. `time` is when it was transmitted or received.
+ */
 export function parseAisMessage(
   msg: unknown,
-  mmsis: Set<string>,
+  vessels: ReadonlyMap<string, string>,
 ): AisFix | undefined {
   const m = msg as {
-    MessageType?: string;
-    MetaData?: {
-      MMSI?: number | string;
-      ShipName?: string;
-      latitude?: number;
-      longitude?: number;
-      time_utc?: string;
-    };
-    Message?: {
-      PositionReport?: {
-        Sog?: number;
-        Cog?: number;
-        Latitude?: number;
-        Longitude?: number;
-        Valid?: boolean;
-      };
-    };
+    type?: string;
+    msg_type?: string;
+    mmsi?: number;
+    time?: string;
+    lat?: number;
+    lon?: number;
+    message?: { Sog?: number; Cog?: number; Valid?: boolean };
   };
-  if (m.MessageType !== "PositionReport" || !m.MetaData) return undefined;
-  const mmsi = String(m.MetaData.MMSI ?? "");
-  if (!mmsis.has(mmsi)) return undefined;
-  const pr = m.Message?.PositionReport;
-  if (pr?.Valid === false) return undefined;
-  const lat = pr?.Latitude ?? m.MetaData.latitude;
-  const lon = pr?.Longitude ?? m.MetaData.longitude;
+  if (m.type !== "event" || m.msg_type !== "PositionReport") return undefined;
+  const mmsi = String(m.mmsi ?? "").padStart(9, "0");
+  const name = vessels.get(mmsi);
+  if (name === undefined || m.message?.Valid === false) return undefined;
+  const { lat, lon } = m;
   if (
     typeof lat !== "number"
     || typeof lon !== "number"
@@ -48,23 +39,13 @@ export function parseAisMessage(
     || Math.abs(lon) > 180
   )
     return undefined;
-  const ts = parseAisTime(m.MetaData.time_utc);
-  if (ts === undefined) return undefined;
-  const fix: AisFix = { mmsi, ts, lat, lon };
-  const name = m.MetaData.ShipName?.trim();
-  if (name) fix.name = name;
-  if (typeof pr?.Sog === "number" && pr.Sog < SOG_NA) fix.sog = pr.Sog;
-  if (typeof pr?.Cog === "number" && pr.Cog < COG_NA) fix.cog = pr.Cog;
+  const ts = Date.parse(m.time ?? "");
+  if (!Number.isFinite(ts)) return undefined;
+  const fix: AisFix = { mmsi, ts, lat, lon, name };
+  const { Sog: sog, Cog: cog } = m.message ?? {};
+  if (typeof sog === "number" && sog < SOG_NA) fix.sog = sog;
+  if (typeof cog === "number" && cog < COG_NA) fix.cog = cog;
   return fix;
-}
-
-/** "2026-09-29 02:09:16.130641461 +0000 UTC" → epoch ms. */
-export function parseAisTime(s: string | undefined): number | undefined {
-  const m =
-    s && /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(\.\d+)? \+0000/.exec(s);
-  if (!m) return undefined;
-  const ms = Date.parse(`${m[1]}T${m[2]}${m[3] ? m[3].slice(0, 4) : ""}Z`);
-  return Number.isFinite(ms) ? ms : undefined;
 }
 
 /** Fixes that can belong to a service date's trips: 03:00 that day to 03:00 the next (local, in `tz`). */
