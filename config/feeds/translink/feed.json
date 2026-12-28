@@ -57,7 +57,7 @@
     "extrapolateSlackS": 70
   },
   "ais": {
-    "$comment": "Live vessel positions from aisstream.io (packages/transit-core/DESIGN.md#seabus-ais; key AISSTREAM_API_KEY in .secrets). The RT service's leader keeps one WebSocket open, records fixes to var/ais-history/translink/ and serves them by the day and in the live endpoint (<feed>/ais); the browser turns them into timetable anchors (packages/transit-core/src/ais/match.ts).",
+    "$comment": "Live vessel positions from Open Waters (packages/transit-core/DESIGN.md#seabus-ais; key OPENWATERS_API_KEY in .secrets). The RT service's leader keeps one WebSocket open, records fixes to var/ais-history/translink/ and serves them by the day and in the live endpoint (<feed>/ais); the browser turns them into timetable anchors (packages/transit-core/src/ais/match.ts).",
     "routes": ["seabus"],
     "$vessels": "MMSIs from MarineTraffic / VesselFinder / MyShipTracking, cross-checked (2026-09-28). Burrard Beaver is the spare.",
     "vessels": [
@@ -66,7 +66,7 @@
       { "mmsi": "316028554", "name": "Burrard Otter II" },
       { "mmsi": "316042365", "name": "Burrard Chinook" }
     ],
-    "$boundingBox": "Burrard Inlet around the crossing and the layup berth, [[lat, lon], [lat, lon]] (aisstream order).",
+    "$boundingBox": "Burrard Inlet around the crossing and the layup berth, [[lat, lon], [lat, lon]]; fixes outside it are ignored.",
     "boundingBox": [[49.27, -123.14], [49.33, -123.05]],
     "$batchS": "Fixes are recorded in batches this often (an empty batch while connected keeps recorder coverage going).",
     "batchS": 10,

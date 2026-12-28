@@ -1,4 +1,4 @@
-// Discover a fleet on aisstream.io: watch an area for a while and list every passenger vessel heard
+// Discover a fleet on Open Waters: watch an area for a while and list every passenger vessel heard
 // (AIS ship types 60-69), with its MMSI, name, size and how often it reported, and where. For finding
 // an operator's MMSIs (feed.json → ais.vessels) and checking coverage before relying on it.
 // Prints names matching --match (a regular expression, case-insensitive) first.
@@ -6,10 +6,12 @@
 //   npx tsx pipelines/discover-ais.ts --box 48.2,-131.5,54.5,-122.8 --minutes 30 \
 //     --match "^(QUEEN OF|SPIRIT OF|COASTAL|SALISH|ISLAND|NORTHERN)"
 //
-// Uses one of the account's three aisstream.io connections while it runs.
+// Uses one of the token's two streams while it runs. OPENWATERS_API_KEY is optional: without it, the
+// box can cover 100 square degrees (400 with a personal token).
 
 import { log } from "@transitopia/data/paths.ts";
-import { aisstreamApiKey } from "@transitopia/server/secrets.ts";
+import { connectOpenWaters } from "@transitopia/server/rt/ais.ts";
+import { openWatersApiKey } from "@transitopia/server/secrets.ts";
 
 const arg = (name: string) => {
   const i = process.argv.indexOf(name);
@@ -21,11 +23,6 @@ if (box.length !== 4 || box.some((x) => !Number.isFinite(x)))
 const [south, west, north, east] = box as [number, number, number, number];
 const minutes = Number(arg("--minutes") ?? 30);
 const match = new RegExp(arg("--match") ?? "$^", "i");
-const key = aisstreamApiKey();
-if (!key)
-  throw new Error(
-    "AISSTREAM_API_KEY missing from the environment and .secrets",
-  );
 
 interface Vessel {
   name: string;
@@ -39,20 +36,14 @@ interface Vessel {
 }
 const vessels = new Map<string, Vessel>();
 
-const ws = new WebSocket("wss://stream.aisstream.io/v0/stream");
+const ws = connectOpenWaters(openWatersApiKey());
 await new Promise<void>((resolve) => {
   ws.addEventListener("open", () => {
     log(`Connected; listening ${minutes} min`);
     ws.send(
       JSON.stringify({
-        APIKey: key,
-        BoundingBoxes: [
-          [
-            [south, west],
-            [north, east],
-          ],
-        ],
-        FilterMessageTypes: ["PositionReport", "ShipStaticData"],
+        type: "subscribe",
+        bbox: [[south, west, north, east]],
       }),
     );
   });
@@ -62,18 +53,15 @@ await new Promise<void>((resolve) => {
         ev.data
       : Buffer.from(await (ev.data as Blob).arrayBuffer()).toString("utf8");
     let msg: {
-      MessageType?: string;
-      MetaData?: {
-        MMSI?: number;
-        ShipName?: string;
-        latitude?: number;
-        longitude?: number;
-      };
-      Message?: {
-        ShipStaticData?: {
-          Type?: number;
-          Dimension?: { A?: number; B?: number };
-        };
+      type?: string;
+      msg_type?: string;
+      mmsi?: number;
+      lat?: number;
+      lon?: number;
+      message?: {
+        Name?: string;
+        Type?: number;
+        Dimension?: { A?: number; B?: number };
       };
     };
     try {
@@ -81,18 +69,17 @@ await new Promise<void>((resolve) => {
     } catch {
       return;
     }
-    const meta = msg.MetaData;
-    if (!meta?.MMSI) {
+    if (msg.type !== "event" || !msg.mmsi) {
       log(`Server message: ${text.slice(0, 300)}`);
       return;
     }
-    const mmsi = String(meta.MMSI);
+    const mmsi = String(msg.mmsi);
     const now = Date.now();
     const v =
       vessels.get(mmsi)
       ?? vessels
         .set(mmsi, {
-          name: (meta.ShipName ?? "").trim(),
+          name: "",
           positions: 0,
           first: now,
           last: now,
@@ -100,19 +87,19 @@ await new Promise<void>((resolve) => {
           lons: [],
         })
         .get(mmsi)!;
-    if (meta.ShipName?.trim()) v.name = meta.ShipName.trim();
-    const s = msg.Message?.ShipStaticData;
-    if (s) {
+    const s = msg.message;
+    if (s && msg.msg_type === "ShipStaticData") {
+      if (s.Name?.trim()) v.name = s.Name.trim();
       if (s.Type !== undefined) v.type = s.Type;
       const d = s.Dimension;
       if (d?.A !== undefined && d.B !== undefined) v.length = d.A + d.B;
     }
-    if (msg.MessageType === "PositionReport") {
+    if (msg.msg_type === "PositionReport") {
       v.positions++;
       v.last = now;
-      if (meta.latitude !== undefined && meta.longitude !== undefined) {
-        v.lats.push(meta.latitude);
-        v.lons.push(meta.longitude);
+      if (msg.lat !== undefined && msg.lon !== undefined) {
+        v.lats.push(msg.lat);
+        v.lons.push(msg.lon);
       }
     }
   });

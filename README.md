@@ -74,7 +74,7 @@ If you want to try changing any of the datasets used (IDs, map, transit data, et
 6. Run the server with `RT_FORWARD_TO=https://transit-api.simonsnow.ca npm run server`
    - This will run everything locally except polling the real-time vehicle position APIs from transit agencies, which will still happen on this fork's API server (`transit-api.simonsnow.ca`).
    - If you want your local server to fetch the live vehicle positions directly, then:
-      1. Optional: create a file called `.secrets` and set any API keys you have there: `AISSTREAM_API_KEY=...`, `TRANSLINK_API_KEY=...`, etc. (BC Transit does not need an API key.)
+      1. Optional: create a file called `.secrets` and set any API keys you have there: `OPENWATERS_API_KEY=...`, `TRANSLINK_API_KEY=...`, etc. (BC Transit does not need an API key.)
       2. Run the server with `RT_POLL=1 npm run server`
 7. In another tab/terminal, start the web frontend with `npm run dev`.
 8. Go to http://localhost:5173/ in your browser.

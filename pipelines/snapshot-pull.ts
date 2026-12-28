@@ -6,7 +6,7 @@
 //
 // Needs rclone with read access to the archive (TRANSITOPIA_ARCHIVE or --remote). Raw recordings
 // exist for the last 60 days only. Everything is private for now: whether TransLink's data may be
-// republished is still being checked (DATA-LICENSES.md; aisstream.io's may be), so there are no
+// republished is still being checked (DATA-LICENSES.md; AIS positions may be), so there are no
 // public snapshots yet.
 
 import { spawnSync } from "node:child_process";
