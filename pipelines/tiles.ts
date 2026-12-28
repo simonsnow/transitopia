@@ -24,6 +24,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { promisify } from "node:util";
+import { checkResponse, retrying } from "@transitopia/data/download.ts";
 import { RAW_DIR, PUBLIC_DIR, log } from "@transitopia/data/paths.ts";
 
 const run = promisify(execFile);
@@ -75,17 +76,28 @@ async function exists(p: string): Promise<boolean> {
 }
 
 async function download(url: string, dest: string): Promise<void> {
-  const res = await fetch(url, {
-    headers: { "User-Agent": "Transitopia (+https://www.transitopia.org)" },
-  });
-  if (!res.ok || !res.body)
-    throw new Error(`Download failed (${res.status}): ${url}`);
   const tmp = `${dest}.part`;
-  await pipeline(
-    Readable.fromWeb(res.body as WebReadableStream),
-    createWriteStream(tmp),
-  );
+  await retrying(url, async () => {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Transitopia (+https://www.transitopia.org)" },
+    });
+    checkResponse(url, res);
+    if (!res.body) throw new Error(`${url}: no body`);
+    await pipeline(
+      Readable.fromWeb(res.body as WebReadableStream),
+      createWriteStream(tmp),
+    );
+  });
   await rename(tmp, dest);
+}
+
+async function downloadText(url: string): Promise<string> {
+  log(`Downloading ${url}`);
+  return retrying(url, async () => {
+    const res = await fetch(url);
+    checkResponse(url, res);
+    return res.text();
+  });
 }
 
 /** Use `pmtiles` from PATH if present, otherwise fetch the pinned go-pmtiles release. */
@@ -127,7 +139,7 @@ async function latestBuildUrl(): Promise<string> {
       .slice(0, 10)
       .replaceAll("-", "");
     const url = `https://build.protomaps.com/${d}.pmtiles`;
-    const res = await fetch(url, { method: "HEAD" });
+    const res = await retrying(url, () => fetch(url, { method: "HEAD" }));
     if (res.ok) return url;
   }
   throw new Error("No Protomaps build found in the last 10 days");
@@ -181,9 +193,9 @@ async function buildTiles(name: string, force: boolean): Promise<void> {
       coordinates: [],
     };
     for (const url of region.polys) {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Download failed (${res.status}): ${url}`);
-      merged.coordinates.push(...polyToGeoJson(await res.text()).coordinates);
+      merged.coordinates.push(
+        ...polyToGeoJson(await downloadText(url)).coordinates,
+      );
     }
     const geojson = join(RAW_DIR, `${name}-boundary.geojson`);
     await mkdir(RAW_DIR, { recursive: true });
