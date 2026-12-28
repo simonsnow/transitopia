@@ -12,16 +12,18 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
-    "@transitopia/data": "*",
-    "@transitopia/db": "*",
     "@transitopia/config": "*",
     "@transitopia/cycling-core": "*",
+    "@transitopia/data": "*",
+    "@transitopia/db": "*",
     "@transitopia/shared": "*",
     "@transitopia/transit-core": "*",
     "gtfs-realtime-bindings": "^3.0.0",
     "hono": "^4.13.24",
     "kysely": "^0.29.9",
+    "onnxruntime-node": "^1.31.1",
     "pg": "^8.23.1",
+    "sharp": "^0.35.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {

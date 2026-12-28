@@ -56,6 +56,7 @@ import {
 import { sharedPlace, type Place } from "./url.ts";
 import { feedKey, vehicleId } from "./keys.ts";
 import type { ServiceAlert } from "./alerts.ts";
+import type { TerminalTraffic } from "@transitopia/transit-core/rt/live.ts";
 import type { SelectedMarker } from "./layers/static.ts";
 
 /** A route + destination leaving a station or stop, with its next departures. */
@@ -132,6 +133,8 @@ export interface PlaceSnapshot extends Place {
    * elevators, escalators, entrances, fares), service changes first. Empty for a bus stop or exchange.
    */
   alerts: ServiceAlert[];
+  /** A ferry terminal's traffic now, from its webcams. */
+  traffic?: TerminalTraffic | undefined;
   /** A bus stop's number on its sign (GTFS stop_code), where the plan has it. */
   code?: string | undefined;
   /**
@@ -250,6 +253,8 @@ export interface PlaceContext {
   /** The place's feed's alerts at t: a train line's that change how it runs, and those naming any of some stops. */
   lineAlerts: (routeKey: string) => ServiceAlert[];
   stopAlerts: (stopIds: ReadonlySet<string>) => ServiceAlert[];
+  /** The traffic waiting at any of some stops now (a ferry terminal's webcams). */
+  stopTraffic?: (stopIds: ReadonlySet<string>) => TerminalTraffic | undefined;
   /**
    * Other loaded feeds' stops in this station or exchange (the registry puts them in it): their
    * departures, routes and bays join its card (packages/transit-map/README.md#feeds). For a stop,
@@ -493,6 +498,7 @@ export function placeSnapshot(
     routes,
     // Its platforms: alerts name those, never the station.
     alerts: p.kind === "station" ? ctx.stopAlerts(stopsOf(plan, p.id)) : [],
+    traffic: p.kind === "station" ? ctx.stopTraffic?.(stopIds) : undefined,
     datasets: ctx.datasetsOf([
       ...routes.map((r): [PlanRoute | undefined, boolean] => [r, false]),
       ...all.flatMap((r) => r.datasets),

@@ -596,6 +596,86 @@ const feedRealtime = z
     `every URL has ${API_KEY_SLOT} when apiKey is set, and none without it`,
   ) satisfies z.ZodType<CadenceConfig>;
 
+/** A point in an image, as shares of its width and height from the top left. */
+const imagePoint = z.tuple([share, share]);
+
+/**
+ * Webcams at a feed's terminals (feed.json → webcams; apps/server/README.md#terminal-webcams): the
+ * server's leader counts the car spaces waiting vehicles take in their latest images.
+ */
+const feedWebcams = z.strictObject({
+  /** The images' dataset registry id (packages/shared/src/datasets.ts). */
+  dataset: z.string().min(1),
+  /** Whose cameras they are: which adapter reads them (apps/server/src/rt/webcams.ts). */
+  provider: z.literal("drivebc"),
+  /** How often each camera's image is asked for. */
+  pollS: pos,
+  /** An image older than this says nothing about the traffic now. */
+  staleS: pos,
+  /** The object detector: an ONNX file (YOLOX, trained on COCO), checked against its SHA-256. */
+  detector: z.strictObject({
+    url: httpsUrl,
+    sha256: z.string().regex(/^[0-9a-f]{64}$/, "a SHA-256 is 64 hex digits"),
+    /** Detections less certain than this aren't counted. */
+    minScore: share,
+    /** Two boxes overlapping more than this (intersection over union) are one vehicle. */
+    maxOverlap: share,
+    /** An image darker than this on average (0-255) can't be counted. */
+    minBrightness: nonNeg,
+  }),
+  terminals: z
+    .array(
+      z.strictObject({
+        /** The terminal's GTFS stop_id. */
+        stop: z.string().min(1),
+        /** Car spaces taken by those waiting, over all its cameras that count, from which it's "moderate" and "busy". */
+        moderateFrom: pos,
+        busyFrom: pos,
+        /** Car spaces on a sailing, to compare them with. */
+        sailingHolds: pos.exactOptional(),
+        cameras: z
+          .array(
+            z
+              .strictObject({
+                id: slug,
+                name: z.string().min(1),
+                /** The provider's number for it. */
+                camera: z.number().int().positive(),
+                /**
+                 * Where waiting vehicles stand in the image, as a polygon: those whose box centre is
+                 * in it are counted. Absent, the camera is shown but not counted.
+                 */
+                queue: z.array(imagePoint).min(3).exactOptional(),
+                /**
+                 * The lanes as the camera sees them, needed with `queue`, to tell how many car spaces
+                 * vehicles take (apps/server/src/rt/car-spaces.ts). All in shares of the image.
+                 */
+                lanes: z
+                  .strictObject({
+                    /** Where the lanes' lines would meet, far away. */
+                    meetAt: imagePoint,
+                    /** The height at which the ground would end. */
+                    horizon: share,
+                    /** 1 / (height below the horizon) grows by this per car space. */
+                    spaceStep: pos,
+                    /** The image's height over its width. */
+                    aspect: pos,
+                    /** A car's box is this wide per height below the horizon. */
+                    carWidth: pos,
+                  })
+                  .exactOptional(),
+              })
+              .refine(
+                (c) => !c.queue === !c.lanes,
+                "a queue needs lanes, and the other way round",
+              ),
+          )
+          .min(1),
+      }),
+    )
+    .min(1),
+});
+
 const feed = z.strictObject({
   id: slug,
   /** How the site names the feed, e.g. "BC Transit (Victoria)". */
@@ -656,6 +736,8 @@ const feed = z.strictObject({
   realtime: feedRealtime.exactOptional(),
   /** Its vessels' AIS positions, streamed by the server's leader (Open Waters). */
   ais: feedAis.exactOptional(),
+  /** Webcams at its terminals, read by the server's leader. */
+  webcams: feedWebcams.exactOptional(),
   /**
    * Rewrites of its stop names before a station's name is taken from them (plan/stations.ts →
    * stationName), in order: for platforms named by direction or with notes, so they group into

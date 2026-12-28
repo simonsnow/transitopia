@@ -13,6 +13,70 @@
     }
   ],
   "dataset": "bc-inland-ferries",
+  "$webcams": "DriveBC's cameras at the Kootenay Lake terminals (numbers from https://www.drivebc.ca/cameras/<n>; Open Government Licence - BC). New images come about every 13.5 minutes at Balfour and 5.5 at Kootenay Bay (update_period_mean, 2026-12-28), so an image older than 35 minutes means one was missed. queue: the lined-up lanes, drawn on the images of 2026-12-27/28; it leaves out Balfour's parked cars and both terminals' lanes for traffic leaving the ferry, and must be redrawn if a camera is moved. Balfour's Busk Road lot is shown but not counted: cars are parked there all day. lanes: how the lanes run and how far apart car fronts are in the image, fitted to a day of lineups (160 pairs of cars at Balfour, 401 at Kootenay Bay); with the horizon used, a car space is the same step near and far. moderateFrom and busyFrom, in car spaces, are guesses (config/feeds/bc-inland-ferries/OPEN-QUESTIONS.md #3). sailingHolds: the MV Osprey 2000's 80 vehicles (the ministry's Kootenay Lake Ferry page, 2026-11-24).",
+  "webcams": {
+    "dataset": "drivebc",
+    "provider": "drivebc",
+    "pollS": 180,
+    "staleS": 2100,
+    "$detector": "YOLOX-m, Apache-2.0 (https://github.com/Megvii-BaseDetection/YOLOX/releases/tag/0.1.1rc0). minScore, maxOverlap: checked by eye on 24 h of images (2026-12-27/28), day and night; lined-up cars overlap a lot, hence the high maxOverlap. minBrightness: a guess; night images under the terminals' lights are fine.",
+    "detector": {
+      "url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx",
+      "sha256": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
+      "minScore": 0.2,
+      "maxOverlap": 0.6,
+      "minBrightness": 20
+    },
+    "terminals": [
+      {
+        "stop": "balfour",
+        "moderateFrom": 20,
+        "busyFrom": 45,
+        "sailingHolds": 80,
+        "cameras": [
+          {
+            "id": "balfour-terminal",
+            "name": "Lineup",
+            "camera": 303,
+            "queue": [[0.537, 0.331], [0.731, 0.310], [0.688, 0.560], [0.662, 0.705], [0.150, 0.620], [0.500, 0.453]],
+            "lanes": {
+              "meetAt": [0.719, 0.338],
+              "horizon": 0.325,
+              "spaceStep": 0.796,
+              "aspect": 0.585,
+              "carWidth": 0.225
+            }
+          },
+          { "id": "balfour-ramp", "name": "Ramp", "camera": 1030 },
+          { "id": "balfour-parking", "name": "Busk Road parking", "camera": 1074 },
+          { "id": "balfour-approach-sw", "name": "Highway, southwest", "camera": 1071 },
+          { "id": "balfour-approach-ne", "name": "Highway, northeast", "camera": 1072 }
+        ]
+      },
+      {
+        "stop": "kootenay-bay",
+        "moderateFrom": 20,
+        "busyFrom": 45,
+        "sailingHolds": 80,
+        "cameras": [
+          {
+            "id": "kootenay-bay-landing",
+            "name": "Lineup",
+            "camera": 304,
+            "queue": [[0.650, 0.363], [0.738, 0.363], [0.777, 0.513], [0.738, 0.684], [0.550, 0.821], [0.075, 0.748], [0.412, 0.534]],
+            "lanes": {
+              "meetAt": [0.777, 0.419],
+              "horizon": 0.325,
+              "spaceStep": 0.515,
+              "aspect": 0.585,
+              "carWidth": 0.200
+            }
+          },
+          { "id": "kootenay-bay-ramp", "name": "Ramp", "camera": 1031 }
+        ]
+      }
+    ]
+  },
   "static": {
     "$comment": "gtfs/ was written on 2026-10-28 from the Kootenay Lake Ferry page (last updated 2026-09-13): its winter schedule, 'in effect as of September 14, 2026, until the third week of June 2027', every sailing by the Osprey 2000, 10 from Balfour (06:30-21:40) and 10 from Kootenay Bay (07:10-22:20), every day, 35-minute crossings. The schedule ends on 2027-06-20, a guess for 'the third week of June' (config/feeds/bc-inland-ferries/OPEN-QUESTIONS.md #1); the page lists no holiday changes. Terminals and the crossing's path are OpenStreetMap's Kootenay Lake Ferry way (https://www.openstreetmap.org/way/32895879, duration 00:35; © OpenStreetMap contributors, ODbL). The cable ferries' crossings are OpenStreetMap's Harrop Ferry (https://www.openstreetmap.org/way/32895640) and Glade Cable Ferry (https://www.openstreetmap.org/way/91791021) ways; each has one trip per direction at 12:00 on every day (service on-demand-2026), only to describe the crossing. A new schedule (the summer one, with the MV Balfour's extra sailings) means editing gtfs/ and its feed_info.txt version.",
     "dir": "gtfs"

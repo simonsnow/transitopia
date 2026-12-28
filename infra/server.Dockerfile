@@ -29,7 +29,7 @@ COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 COPY --from=tippecanoe /usr/local/bin/tippecanoe /usr/local/bin/tippecanoe
 WORKDIR /app
 # Dependencies first, for the layer cache. Every workspace's package.json is needed for npm ci.
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY packages/cycling-core/package.json packages/cycling-core/

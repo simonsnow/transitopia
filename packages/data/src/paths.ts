@@ -92,6 +92,8 @@ export const GTFS_RAW_DIR = join(RAW_DIR, "gtfs");
 export const RT_HISTORY_DIR = join(VAR_DIR, "rt-history");
 export const AIS_HISTORY_DIR = join(VAR_DIR, "ais-history");
 export const DISPATCH_HISTORY_DIR = join(VAR_DIR, "dispatch-history");
+/** Models the server downloads (apps/server/README.md#terminal-webcams). */
+export const MODELS_DIR = join(VAR_DIR, "models");
 /** The server's export of the corrections in its database (TRANSITOPIA_CORRECTIONS_DIR). */
 export const CORRECTIONS_EXPORT_DIR = join(VAR_DIR, "corrections");
 /** Served at the web root by the transit viewer (/data/…, /tiles/…, /basemap-assets/…). */
