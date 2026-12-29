@@ -10,11 +10,11 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@maplibre/maplibre-gl-style-spec": "^26.5.1",
+    "@maplibre/maplibre-gl-style-spec": "^27.2.0",
     "@transitopia/map-style": "*",
     "@transitopia/shared": "*",
     "@transitopia/transit-core": "*",
-    "maplibre-gl": "^6.21.0"
+    "maplibre-gl": "^6.23.1"
   },
   "devDependencies": {
     "@transitopia/config": "*",
