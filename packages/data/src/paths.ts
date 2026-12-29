@@ -52,6 +52,8 @@ export const NETWORKS_DIR = join(CONFIG_ROOT, "networks");
 export const REGIONS_DIR = join(CONFIG_ROOT, "regions");
 /** config/cycling/cycling.json: the cycling map's area and classification (readCyclingConfig). */
 export const CYCLING_CONFIG_DIR = join(CONFIG_ROOT, "cycling");
+/** config/basemap/: the boundaries of the site's basemap (pipelines/tiles.ts). */
+export const BASEMAP_CONFIG_DIR = join(CONFIG_ROOT, "basemap");
 
 // Corrections: the committed files, or on the server an export of the ones in its
 // database (TRANSITOPIA_CORRECTIONS_DIR, laid out like config/: correctionPaths).

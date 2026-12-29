@@ -14,6 +14,7 @@ import {
   chmod,
   mkdir,
   readdir,
+  readFile,
   rename,
   rm,
   stat,
@@ -25,7 +26,12 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { promisify } from "node:util";
 import { checkResponse, retrying } from "@transitopia/data/download.ts";
-import { RAW_DIR, PUBLIC_DIR, log } from "@transitopia/data/paths.ts";
+import {
+  BASEMAP_CONFIG_DIR,
+  RAW_DIR,
+  PUBLIC_DIR,
+  log,
+} from "@transitopia/data/paths.ts";
 
 const run = promisify(execFile);
 
@@ -36,7 +42,7 @@ interface Region {
   out: string;
   /** [west, south, east, north] */
   bbox?: readonly [number, number, number, number];
-  /** Osmosis .poly boundaries, together one GeoJSON MultiPolygon for `pmtiles extract --region`. */
+  /** Osmosis .poly boundaries in config/basemap/, together one GeoJSON MultiPolygon for `pmtiles extract --region`. */
   polys?: readonly string[];
 }
 const REGIONS: Record<string, Region> = {
@@ -48,16 +54,12 @@ const REGIONS: Record<string, Region> = {
   /**
    * The site's basemap: where its feeds are (docs/DESIGN.md#feeds-operators-and-rail-networks),
    * Geofabrik's boundaries of British Columbia, Alberta (Calgary) and Washington (for Seattle), the
-   * first two also the cycling map's (config/cycling/cycling.json). Named after nothing in
+   * first two also the cycling map's (config/cycling/cycling.json), kept in config/basemap/. Named after nothing in
    * particular, so the file keeps its name as the area grows.
    */
   site: {
     out: "protomaps.pmtiles",
-    polys: [
-      "https://download.geofabrik.de/north-america/canada/british-columbia.poly",
-      "https://download.geofabrik.de/north-america/canada/alberta.poly",
-      "https://download.geofabrik.de/north-america/us/washington.poly",
-    ],
+    polys: ["british-columbia.poly", "alberta.poly", "washington.poly"],
   },
 };
 const FONTS = ["Noto Sans Regular", "Noto Sans Medium", "Noto Sans Italic"];
@@ -89,15 +91,6 @@ async function download(url: string, dest: string): Promise<void> {
     );
   });
   await rename(tmp, dest);
-}
-
-async function downloadText(url: string): Promise<string> {
-  log(`Downloading ${url}`);
-  return retrying(url, async () => {
-    const res = await fetch(url);
-    checkResponse(url, res);
-    return res.text();
-  });
 }
 
 /** Use `pmtiles` from PATH if present, otherwise fetch the pinned go-pmtiles release. */
@@ -192,9 +185,10 @@ async function buildTiles(name: string, force: boolean): Promise<void> {
       type: "MultiPolygon",
       coordinates: [],
     };
-    for (const url of region.polys) {
+    for (const file of region.polys) {
       merged.coordinates.push(
-        ...polyToGeoJson(await downloadText(url)).coordinates,
+        ...polyToGeoJson(await readFile(join(BASEMAP_CONFIG_DIR, file), "utf8"))
+          .coordinates,
       );
     }
     const geojson = join(RAW_DIR, `${name}-boundary.geojson`);
