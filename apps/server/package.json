@@ -19,7 +19,7 @@
     "@transitopia/shared": "*",
     "@transitopia/transit-core": "*",
     "gtfs-realtime-bindings": "^3.0.0",
-    "hono": "^4.13.24",
+    "hono": "^5.0.1",
     "kysely": "^0.29.10",
     "onnxruntime-node": "^1.31.1",
     "pg": "^8.23.1",
